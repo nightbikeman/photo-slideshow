@@ -33,6 +33,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR, help="Where to cache the photo index and geocode results.")
     p.add_argument("--rebuild-index", action="store_true", help="Ignore the cached photo index and rescan everything.")
     p.add_argument(
+        "--min-size",
+        type=int,
+        default=640,
+        help="Skip photos smaller than this on their shortest side, in pixels (default: 640). Use 0 to disable.",
+    )
+    p.add_argument(
         "--contact",
         default=None,
         help="Optional contact info (name/email/URL) appended to the User-Agent sent to the OpenStreetMap "
@@ -64,6 +70,20 @@ def main():
 
     if not entries:
         print(f"error: no photos found under {root}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.min_size > 0:
+        before = len(entries)
+        entries = [
+            e for e in entries
+            if e.width is None or e.height is None or min(e.width, e.height) >= args.min_size
+        ]
+        skipped = before - len(entries)
+        if skipped:
+            print(f"Skipping {skipped} photo(s) smaller than {args.min_size}px on their shortest side.")
+
+    if not entries:
+        print(f"error: no photos at least {args.min_size}px found under {root}", file=sys.stderr)
         sys.exit(1)
 
     with_location = sum(1 for e in entries if e.lat is not None)

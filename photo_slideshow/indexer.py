@@ -32,6 +32,8 @@ class PhotoEntry:
     taken_ts: float | None  # epoch seconds, best-effort
     lat: float | None
     lon: float | None
+    width: int | None = None
+    height: int | None = None
 
     @property
     def taken_dt(self) -> datetime | None:
@@ -41,6 +43,14 @@ class PhotoEntry:
 def _rational_to_deg(value) -> float:
     d, m, s = value
     return float(d) + float(m) / 60.0 + float(s) / 3600.0
+
+
+def _image_dimensions(path: Path) -> tuple[int | None, int | None]:
+    try:
+        with Image.open(path) as img:
+            return img.size
+    except Exception:
+        return None, None
 
 
 def _exif_metadata(path: Path) -> tuple[float | None, float | None, float | None]:
@@ -168,7 +178,7 @@ def build_index(
         except OSError:
             continue
         prior = cached.get(str(path))
-        if prior and prior["mtime"] == stat.st_mtime and prior["size"] == stat.st_size:
+        if prior and "width" in prior and prior["mtime"] == stat.st_mtime and prior["size"] == stat.st_size:
             entries.append(PhotoEntry(**prior))
         else:
             to_process.append((path, stat))
@@ -196,9 +206,11 @@ def build_index(
         if taken_ts is None:
             taken_ts = stat.st_mtime
 
+        width, height = _image_dimensions(path)
+
         return PhotoEntry(
             path=str(path), mtime=stat.st_mtime, size=stat.st_size,
-            taken_ts=taken_ts, lat=lat, lon=lon,
+            taken_ts=taken_ts, lat=lat, lon=lon, width=width, height=height,
         )
 
     if to_process:

@@ -66,6 +66,7 @@ you're offline.
 | `--fade-ms` | `600` | Crossfade duration between photos, `0` to disable |
 | `--cache-dir` | `~/.cache/photo-slideshow` | Where the photo index + geocode cache live |
 | `--rebuild-index` | off | Ignore the cached index and rescan every file |
+| `--min-size` | `640` | Skip photos smaller than this on their shortest side (pixels); `0` disables filtering |
 | `--contact` | none | Optional name/email/URL appended to the User-Agent sent to Nominatim, per its usage policy — helps if you ever hit rate-limit issues |
 
 ### Controls

@@ -2,9 +2,9 @@
 #
 # Assumes the app is installed at ~/.local/share/photo-slideshow with its
 # Python dependencies in a venv there (this is what the Ansible playbook in
-# ansible/ sets up). Edit the ExecStart line's --dir/--interval/--fade-ms to
-# taste, or use the Ansible playbook, which templates this file for you from
-# variables instead.
+# ansible/ sets up). Edit the ExecStart line's --dir/--interval/--fade-ms/
+# --min-size to taste, or use the Ansible playbook, which templates this
+# file for you from variables instead.
 #
 # Manual install:
 #   mkdir -p ~/.config/systemd/user
@@ -22,7 +22,7 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 WorkingDirectory=%h/.local/share/photo-slideshow
-ExecStart=%h/.local/share/photo-slideshow/.venv/bin/python3 %h/.local/share/photo-slideshow/main.py --dir %h/Pictures --interval 8 --fade-ms 600
+ExecStart=%h/.local/share/photo-slideshow/.venv/bin/python3 %h/.local/share/photo-slideshow/main.py --dir %h/Pictures --interval 8 --fade-ms 600 --min-size 640
 Restart=on-failure
 RestartSec=5
 

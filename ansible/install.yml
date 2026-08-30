@@ -26,6 +26,7 @@
     photo_dir: "{{ ansible_facts['env']['HOME'] }}/Pictures"
     slideshow_interval: 8
     slideshow_fade_ms: 600
+    slideshow_min_size: 640
     slideshow_contact: ""
     enable_service: true
 
