@@ -1,0 +1,30 @@
+# Standalone systemd --user unit for the photo slideshow.
+#
+# Assumes the app is installed at ~/.local/share/photo-slideshow with its
+# Python dependencies in a venv there (this is what the Ansible playbook in
+# ansible/ sets up). Edit the ExecStart line's --dir/--interval/--fade-ms to
+# taste, or use the Ansible playbook, which templates this file for you from
+# variables instead.
+#
+# Manual install:
+#   mkdir -p ~/.config/systemd/user
+#   cp systemd/photo-slideshow.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now photo-slideshow.service
+#
+# Logs: journalctl --user -u photo-slideshow.service -f
+
+[Unit]
+Description=Photo Slideshow
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/photo-slideshow
+ExecStart=%h/.local/share/photo-slideshow/.venv/bin/python3 %h/.local/share/photo-slideshow/main.py --dir %h/Pictures --interval 8 --fade-ms 600
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

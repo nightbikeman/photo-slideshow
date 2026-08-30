@@ -1,0 +1,90 @@
+---
+# Installs the photo slideshow's dependencies into a venv and sets it up as
+# a systemd --user service.
+#
+# Usage (from the ansible/ directory):
+#   ansible-playbook -i inventory.ini install.yml
+#
+# Common overrides:
+#   ansible-playbook -i inventory.ini install.yml \
+#     -e photo_dir=~/Pictures/Takeout \
+#     -e slideshow_interval=10 \
+#     -e slideshow_contact="you@example.com"
+#
+# To deploy onto a different host that doesn't already have the repo
+# checked out, set photo_slideshow_git_repo to a git URL and it'll be
+# cloned/updated to photo_slideshow_dir first.
+
+- name: Install and configure the photo slideshow
+  hosts: photo_slideshow
+  become: false
+
+  vars:
+    photo_slideshow_dir: "{{ (playbook_dir + '/..') | realpath }}"
+    photo_slideshow_git_repo: ""
+    photo_slideshow_git_version: "main"
+    photo_dir: "{{ ansible_facts['env']['HOME'] }}/Pictures"
+    slideshow_interval: 8
+    slideshow_fade_ms: 600
+    slideshow_contact: ""
+    enable_service: true
+
+  tasks:
+    - name: Install system packages (RedHat/Fedora family)
+      become: true
+      ansible.builtin.package:
+        name:
+          - python3
+          - python3-pip
+        state: present
+      when: ansible_facts['os_family'] == "RedHat"
+
+    - name: Install system packages (Debian/Ubuntu family)
+      become: true
+      ansible.builtin.package:
+        name:
+          - python3
+          - python3-pip
+          - python3-venv
+        state: present
+      when: ansible_facts['os_family'] == "Debian"
+
+    - name: Clone/update the photo-slideshow repo
+      ansible.builtin.git:
+        repo: "{{ photo_slideshow_git_repo }}"
+        dest: "{{ photo_slideshow_dir }}"
+        version: "{{ photo_slideshow_git_version }}"
+      when: photo_slideshow_git_repo | length > 0
+
+    - name: Install Python dependencies into a virtualenv
+      ansible.builtin.pip:
+        requirements: "{{ photo_slideshow_dir }}/requirements.txt"
+        virtualenv: "{{ photo_slideshow_dir }}/.venv"
+        virtualenv_command: python3 -m venv
+
+    - name: Ensure the systemd user directory exists
+      ansible.builtin.file:
+        path: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user"
+        state: directory
+        mode: "0755"
+
+    - name: Install the systemd user unit
+      ansible.builtin.template:
+        src: photo-slideshow.service.j2
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/photo-slideshow.service"
+        mode: "0644"
+      register: unit_file
+
+    - name: Reload the systemd user daemon
+      ansible.builtin.systemd:
+        daemon_reload: true
+        scope: user
+      when: unit_file.changed
+
+    - name: Enable and start the photo-slideshow service
+      ansible.builtin.systemd:
+        name: photo-slideshow.service
+        enabled: true
+        state: started
+        scope: user
+      when: enable_service | bool
