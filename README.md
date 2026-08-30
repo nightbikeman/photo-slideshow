@@ -143,6 +143,47 @@ default it targets `localhost` (the machine you run it from); to deploy to a
 different host, add it to `ansible/inventory.ini` and set
 `photo_slideshow_git_repo` so Ansible knows where to clone the code from.
 
+This option (A or B) is for running the slideshow under your own
+already-logged-in desktop session. For a dedicated single-purpose machine
+like a Raspberry Pi with nobody normally logged in, use Option C instead.
+
+### Option C: dedicated kiosk user (headless Raspberry Pi)
+
+`ansible/kiosk.yml` sets up its own `pictures` OS user that boots straight
+into the slideshow fullscreen — getty autologin on tty1 → `startx` → a
+minimal openbox session → the app — with nobody ever needing to
+interactively log into that account. Built for Raspberry Pi OS **Lite**
+(no desktop) on a Pi 4, though it should work on any Debian/apt machine.
+
+Prerequisites:
+- SSH access to the device with a sudo-capable admin user (enable SSH and
+  set a user/key via Raspberry Pi Imager's advanced options when flashing).
+- The `ansible.posix` collection: `ansible-galaxy collection install ansible.posix`
+- Your photo library already on the device at wherever `photo_dir` will
+  point (e.g. a mounted USB SSD — recommended over the SD card for a
+  library this size, both for speed and wear). Getting it there is a
+  separate, much bigger transfer than this playbook's job of syncing the
+  source code; a starting point:
+  ```bash
+  rsync -av ~/Photos/Takeout/ pi@raspberrypi.local:~/Pictures/
+  ```
+- Add the device to `ansible/inventory.ini`'s `[photo_slideshow_kiosk]`
+  group first.
+
+```bash
+ansible-playbook -i inventory.ini kiosk.yml \
+  -e photo_dir=/home/pictures/Pictures \
+  -e slideshow_active_hours="07:00-23:00"
+```
+
+Re-running the playbook re-syncs the code and re-renders the config, and
+restarts the kiosk session automatically if anything changed — same
+reconfigure-by-re-running story as Option B.
+
+If X fails to start with a permissions error, check that
+`/etc/X11/Xwrapper.config` has `allowed_users=anybody` (Raspberry Pi OS
+ships this by default).
+
 ## Testing
 
 ```bash

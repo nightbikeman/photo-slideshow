@@ -1,0 +1,10 @@
+#!/bin/sh
+# Managed by Ansible (ansible/kiosk.yml) - do not edit by hand.
+
+xset s off
+xset -dpms
+xset s noblank
+
+openbox-session &
+
+exec {{ photo_slideshow_dir }}/.venv/bin/python3 {{ photo_slideshow_dir }}/main.py

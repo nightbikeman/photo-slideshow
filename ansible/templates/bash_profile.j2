@@ -1,0 +1,11 @@
+# Managed by Ansible (ansible/kiosk.yml) - do not edit by hand.
+#
+# Auto-starts the kiosk X session on the autologin'd tty1 console. Loops so
+# a crash respawns the display instead of dropping to a bare text console.
+
+if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
+  while true; do
+    startx -- -nocursor
+    sleep 2
+  done
+fi

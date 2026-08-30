@@ -1,0 +1,161 @@
+---
+# Sets up a dedicated 'pictures' OS user on a headless Raspberry Pi (or any
+# Debian/apt machine) that boots straight into a fullscreen photo slideshow
+# kiosk: getty autologin -> startx -> a minimal openbox session -> the app.
+# No human ever needs to interactively log into this account.
+#
+# Targets Raspberry Pi OS Lite (no desktop) primarily; also works fine on
+# top of a Desktop image, it just adds this account/session alongside
+# whatever's already there.
+#
+# Prerequisites:
+#   - SSH access to the Pi with a passwordless-or-promptable-sudo admin
+#     user (enable SSH + set a user/key via Raspberry Pi Imager's advanced
+#     options when flashing).
+#   - The `ansible.posix` collection (for the `synchronize` module):
+#       ansible-galaxy collection install ansible.posix
+#   - The actual photo library already present on the Pi at wherever
+#     `photo_dir` points (e.g. a mounted USB SSD) — getting a large Takeout
+#     export onto the device is a separate, much bigger transfer than this
+#     playbook's job of syncing the ~1MB of source code. A starting point:
+#       rsync -av ~/Photos/Takeout/ pi@raspberrypi.local:~/Pictures/
+#   - Add the Pi to inventory.ini's [photo_slideshow_kiosk] group first.
+#
+# Usage:
+#   ansible-playbook -i inventory.ini kiosk.yml \
+#     -e photo_dir=/home/pictures/Pictures \
+#     -e slideshow_active_hours="07:00-23:00"
+#
+# Re-running the playbook is the whole "update the code or settings" story:
+# it re-syncs the source and re-renders the config, and restarts the kiosk
+# session (via getty@tty1) if anything actually changed.
+
+- name: Set up a dedicated kiosk user for the photo slideshow
+  hosts: photo_slideshow_kiosk
+  become: true
+
+  vars:
+    kiosk_user: pictures
+    photo_slideshow_dir: "/home/{{ kiosk_user }}/photo-slideshow"
+    photo_dir: "/home/{{ kiosk_user }}/Pictures"
+    slideshow_interval: 8
+    slideshow_fade_ms: 600
+    slideshow_min_size: 640
+    slideshow_exclude: []
+    slideshow_active_hours: ""
+    slideshow_contact: ""
+
+  tasks:
+    - name: Create the pictures user
+      ansible.builtin.user:
+        name: "{{ kiosk_user }}"
+        shell: /bin/bash
+        password: "!"  # locked: no password login. Autologin bypasses the prompt entirely, so this is standard for a kiosk account.
+        groups: video,render,input,tty
+        append: true
+        create_home: true
+
+    - name: Install X11, a minimal window manager, and kiosk dependencies
+      ansible.builtin.apt:
+        name:
+          - xserver-xorg
+          - xinit
+          - openbox
+          - x11-xserver-utils
+          - python3
+          - python3-pip
+          - python3-venv
+          - rsync
+        state: present
+        update_cache: true
+
+    - name: Sync the app source to the pictures user's home
+      ansible.posix.synchronize:
+        src: "{{ (playbook_dir + '/..') | realpath }}/"
+        dest: "{{ photo_slideshow_dir }}/"
+        delete: true
+        rsync_opts:
+          - "--exclude=.git"
+          - "--exclude=.venv"
+          - "--exclude=__pycache__"
+          - "--exclude=.pytest_cache"
+          - "--exclude=ansible"
+      register: app_sync
+
+    - name: Fix ownership of the synced app directory
+      ansible.builtin.file:
+        path: "{{ photo_slideshow_dir }}"
+        state: directory
+        recurse: true
+        owner: "{{ kiosk_user }}"
+        group: "{{ kiosk_user }}"
+
+    - name: Install Python dependencies into a virtualenv
+      become_user: "{{ kiosk_user }}"
+      ansible.builtin.pip:
+        requirements: "{{ photo_slideshow_dir }}/requirements.txt"
+        virtualenv: "{{ photo_slideshow_dir }}/.venv"
+        virtualenv_command: python3 -m venv
+
+    - name: Ensure the pictures user's config directory exists
+      ansible.builtin.file:
+        path: "/home/{{ kiosk_user }}/.config/photo-slideshow"
+        state: directory
+        owner: "{{ kiosk_user }}"
+        group: "{{ kiosk_user }}"
+        mode: "0755"
+
+    - name: Install the config file
+      ansible.builtin.template:
+        src: config.yaml.j2
+        dest: "/home/{{ kiosk_user }}/.config/photo-slideshow/config.yaml"
+        owner: "{{ kiosk_user }}"
+        group: "{{ kiosk_user }}"
+        mode: "0644"
+      register: config_file
+
+    - name: Install .xinitrc
+      ansible.builtin.template:
+        src: xinitrc.j2
+        dest: "/home/{{ kiosk_user }}/.xinitrc"
+        owner: "{{ kiosk_user }}"
+        group: "{{ kiosk_user }}"
+        mode: "0755"
+      register: xinitrc_file
+
+    - name: Install .bash_profile (auto-starts X on tty1 login)
+      ansible.builtin.template:
+        src: bash_profile.j2
+        dest: "/home/{{ kiosk_user }}/.bash_profile"
+        owner: "{{ kiosk_user }}"
+        group: "{{ kiosk_user }}"
+        mode: "0644"
+
+    - name: Ensure the getty@tty1 drop-in directory exists
+      ansible.builtin.file:
+        path: /etc/systemd/system/getty@tty1.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Configure getty autologin for the pictures user on tty1
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/getty@tty1.service.d/override.conf
+        content: |
+          [Service]
+          ExecStart=
+          ExecStart=-/sbin/agetty --autologin {{ kiosk_user }} --noclear %I $TERM
+        mode: "0644"
+      register: getty_override
+
+    - name: Reload the systemd daemon (autologin config changed)
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: getty_override.changed
+
+    - name: Restart the kiosk session to pick up changes
+      ansible.builtin.systemd:
+        name: getty@tty1.service
+        state: restarted
+      when: >
+        getty_override.changed or app_sync.changed or
+        config_file.changed or xinitrc_file.changed
