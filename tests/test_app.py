@@ -1,0 +1,170 @@
+from datetime import time as dt_time
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QKeyEvent
+
+from photo_slideshow import app as app_mod
+from photo_slideshow.app import Playlist, SlideshowWindow
+from photo_slideshow.indexer import PhotoEntry
+
+
+def _entries(n=5) -> list[PhotoEntry]:
+    return [
+        PhotoEntry(path=f"/photos/{i}.jpg", mtime=0, size=0, taken_ts=1000.0 + i, lat=None, lon=None)
+        for i in range(n)
+    ]
+
+
+def _press(win, key):
+    win.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier))
+
+
+def _fake_response(city="Testville", country="Testland"):
+    resp = MagicMock(ok=True)
+    resp.json.return_value = {"address": {"city": city, "country": country}}
+    return resp
+
+
+@pytest.fixture
+def window(qapp, tmp_path):
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=_entries(),
+            interval_ms=100_000,
+            fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+        )
+        yield win
+        win.close()
+
+
+# -- Playlist ---------------------------------------------------------------
+
+def test_playlist_never_repeats_across_reshuffle_boundary():
+    entries = _entries(3)
+    playlist = Playlist(entries)
+    seen = [playlist.next() for _ in range(200)]
+    for a, b in zip(seen, seen[1:]):
+        assert a is not b
+
+
+def test_playlist_visits_every_entry_each_cycle():
+    entries = _entries(5)
+    playlist = Playlist(entries)
+    first_cycle = {id(playlist.next()) for _ in range(5)}
+    assert first_cycle == {id(e) for e in entries}
+
+
+# -- keyboard controls --------------------------------------------------
+
+def test_right_and_left_navigate(window):
+    start = window.current_entry
+    _press(window, Qt.Key.Key_Right)
+    after_right = window.current_entry
+    assert after_right is not start
+
+    _press(window, Qt.Key.Key_Left)
+    assert window.current_entry is start
+
+
+def test_space_toggles_pause_and_shows_badge(window):
+    assert window.pause_label.isVisible() is False
+    _press(window, Qt.Key.Key_Space)
+    assert window.timer.isActive() is False
+    assert window.pause_label.isVisible() is True
+
+    _press(window, Qt.Key.Key_Space)
+    assert window.timer.isActive() is True
+    assert window.pause_label.isVisible() is False
+
+
+def test_navigation_while_paused_does_not_resume_timer(window):
+    _press(window, Qt.Key.Key_Space)  # pause
+    before = window.current_entry
+    _press(window, Qt.Key.Key_Right)
+    assert window.current_entry is not before
+    assert window.timer.isActive() is False
+
+
+# -- fade state machine --------------------------------------------------
+
+def test_rapid_next_photo_during_fade_does_not_crash(qapp, tmp_path):
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=_entries(10), interval_ms=100_000, fade_ms=200,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+        )
+        try:
+            for _ in range(10):
+                win.next_photo()  # fires while the previous fade is still mid-animation
+            assert win._fade_phase in ("out", "in")
+            assert win.current_entry is not None
+        finally:
+            win.close()
+
+
+# -- active hours ---------------------------------------------------------
+
+def test_active_hours_blanks_and_composes_with_pause(qapp, tmp_path):
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=_entries(), interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            active_hours=(dt_time(9, 0), dt_time(17, 0)),
+        )
+        try:
+            with patch.object(app_mod, "datetime") as mock_dt:
+                mock_dt.now.return_value.time.return_value = dt_time(2, 0)  # outside 9-17
+                win._check_active_hours()
+            assert win.blanked is True
+            assert win.blank_overlay.isVisible() is True
+            assert win.timer.isActive() is False
+
+            win.toggle_pause()  # pause while already blanked
+
+            with patch.object(app_mod, "datetime") as mock_dt:
+                mock_dt.now.return_value.time.return_value = dt_time(12, 0)  # back inside 9-17
+                win._check_active_hours()
+            assert win.blanked is False
+            assert win.blank_overlay.isVisible() is False
+            assert win.timer.isActive() is False, "still manually paused, should not auto-resume"
+
+            win.toggle_pause()  # unpause
+            assert win.timer.isActive() is True
+        finally:
+            win.close()
+
+
+def test_no_active_hours_never_blanks(window):
+    window._check_active_hours()
+    assert window.blanked is False
+    assert window.timer.isActive() is True
+
+
+# -- video badge ----------------------------------------------------------
+
+def test_video_badge_shown_only_for_video_entries(qapp, tmp_path):
+    entries = _entries(2)
+    entries[0].is_video = True
+    entries[0].display_path = entries[0].path  # avoid touching the filesystem
+
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+        )
+        try:
+            win._advance(entries[0], animate=False)
+            assert win.video_badge.isVisible() is True
+
+            win._advance(entries[1], animate=False)
+            assert win.video_badge.isVisible() is False
+        finally:
+            win.close()

@@ -1,0 +1,13 @@
+# Managed by Ansible (ansible/install.yml) - do not edit by hand, edit the
+# playbook's variables instead and re-run it.
+
+{% set config = {
+  'dir': photo_dir,
+  'interval': slideshow_interval,
+  'fade_ms': slideshow_fade_ms,
+  'min_size': slideshow_min_size,
+  'exclude': slideshow_exclude,
+} %}
+{% if slideshow_active_hours %}{% set _ = config.update({'active_hours': slideshow_active_hours}) %}{% endif %}
+{% if slideshow_contact %}{% set _ = config.update({'contact': slideshow_contact}) %}{% endif %}
+{{ config | to_nice_yaml(indent=2) }}

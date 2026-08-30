@@ -1,5 +1,7 @@
-# Managed by Ansible (ansible/install.yml) - do not edit by hand, edit the
-# playbook's variables instead and re-run it.
+# Managed by Ansible (ansible/install.yml) - do not edit by hand. All the
+# actual settings (photo dir, interval, etc.) live in
+# ~/.config/photo-slideshow/config.yaml, not here, so this file never needs
+# to change once installed.
 
 [Unit]
 Description=Photo Slideshow
@@ -9,8 +11,7 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 WorkingDirectory={{ photo_slideshow_dir }}
-{% set contact_arg = ' --contact "' ~ slideshow_contact ~ '"' if slideshow_contact else '' %}
-ExecStart={{ photo_slideshow_dir }}/.venv/bin/python3 {{ photo_slideshow_dir }}/main.py --dir "{{ photo_dir }}" --interval {{ slideshow_interval }} --fade-ms {{ slideshow_fade_ms }} --min-size {{ slideshow_min_size }}{{ contact_arg }}
+ExecStart={{ photo_slideshow_dir }}/.venv/bin/python3 {{ photo_slideshow_dir }}/main.py
 Restart=on-failure
 RestartSec=5
 

@@ -2,16 +2,19 @@
 #
 # Assumes the app is installed at ~/.local/share/photo-slideshow with its
 # Python dependencies in a venv there (this is what the Ansible playbook in
-# ansible/ sets up). Edit the ExecStart line's --dir/--interval/--fade-ms/
-# --min-size to taste, or use the Ansible playbook, which templates this
-# file for you from variables instead.
+# ansible/ sets up). All settings (photo dir, interval, excludes, active
+# hours, ...) come from ~/.config/photo-slideshow/config.yaml (copy
+# config.example.yaml there and edit it) rather than flags on ExecStart, so
+# this unit file itself never needs to change.
 #
 # Manual install:
-#   mkdir -p ~/.config/systemd/user
+#   mkdir -p ~/.config/systemd/user ~/.config/photo-slideshow
 #   cp systemd/photo-slideshow.service ~/.config/systemd/user/
+#   cp config.example.yaml ~/.config/photo-slideshow/config.yaml   # then edit it
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now photo-slideshow.service
 #
+# After editing the config file: systemctl --user restart photo-slideshow.service
 # Logs: journalctl --user -u photo-slideshow.service -f
 
 [Unit]
@@ -22,7 +25,7 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 WorkingDirectory=%h/.local/share/photo-slideshow
-ExecStart=%h/.local/share/photo-slideshow/.venv/bin/python3 %h/.local/share/photo-slideshow/main.py --dir %h/Pictures --interval 8 --fade-ms 600 --min-size 640
+ExecStart=%h/.local/share/photo-slideshow/.venv/bin/python3 %h/.local/share/photo-slideshow/main.py
 Restart=on-failure
 RestartSec=5
 

@@ -4,6 +4,7 @@ exhausted) order with a caption showing date + place name."""
 from __future__ import annotations
 
 import random
+from datetime import datetime, time as dt_time
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -15,6 +16,12 @@ from .geocode import Geocoder, cache_key
 from .indexer import PhotoEntry
 
 PRELOAD_CACHE_SIZE = 4
+
+
+def _display_path(entry: PhotoEntry) -> str:
+    """The actual image file to render for an entry: a video's extracted
+    still-frame thumbnail if it has one, else the entry's own path."""
+    return entry.display_path or entry.path
 
 
 def load_pixmap(path: str) -> QPixmap | None:
@@ -91,12 +98,15 @@ class SlideshowWindow(QWidget):
         fade_ms: int,
         geocode_cache_path: Path,
         user_agent: str,
+        active_hours: tuple[dt_time, dt_time] | None = None,
     ):
         super().__init__()
         self.setWindowTitle("Photo Slideshow")
         self.setStyleSheet("background-color: black;")
         self.fade_ms = fade_ms
         self.interval_ms = interval_ms
+        self.active_hours = active_hours
+        self.blanked = False
 
         self.playlist = Playlist(entries)
         self.history: list[PhotoEntry] = []
@@ -131,6 +141,17 @@ class SlideshowWindow(QWidget):
         )
         self.pause_label.hide()
 
+        self.video_badge = QLabel("▶", self)
+        self.video_badge.setStyleSheet(
+            "color: white; background-color: rgba(0, 0, 0, 160); "
+            "padding: 6px 10px; font-size: 16px; font-weight: bold; border-radius: 6px;"
+        )
+        self.video_badge.hide()
+
+        self.blank_overlay = QWidget(self)
+        self.blank_overlay.setStyleSheet("background-color: black;")
+        self.blank_overlay.hide()
+
         self.fade_anim = QPropertyAnimation(self.opacity_effect, b"opacity")
         self.fade_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
 
@@ -142,6 +163,11 @@ class SlideshowWindow(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.next_photo)
         self.timer.start(self.interval_ms)
+
+        self.schedule_timer = QTimer(self)
+        self.schedule_timer.timeout.connect(self._check_active_hours)
+        self.schedule_timer.start(60_000)
+        self._check_active_hours()
 
         self.showFullScreen()
         self._advance(self.playlist.next(), animate=False)
@@ -157,26 +183,50 @@ class SlideshowWindow(QWidget):
             self.history.append(entry)
             self.hist_pos = len(self.history) - 1
         self._advance(entry, animate=True)
-        if not self.timer_paused:
-            self.timer.start(self.interval_ms)
+        self._update_timer_state()
 
     def previous_photo(self):
         if self.hist_pos <= 0:
             return
         self.hist_pos -= 1
         self._advance(self.history[self.hist_pos], animate=True)
-        if not self.timer_paused:
-            self.timer.start(self.interval_ms)
+        self._update_timer_state()
 
     def toggle_pause(self):
         self.timer_paused = not self.timer_paused
+        self.pause_label.setVisible(self.timer_paused)
         if self.timer_paused:
-            self.timer.stop()
-            self.pause_label.show()
             self._position_pause_indicator()
-        else:
+        self._update_timer_state()
+
+    # -- scheduling -------------------------------------------------------
+
+    def _timer_should_run(self) -> bool:
+        return not self.timer_paused and not self.blanked
+
+    def _update_timer_state(self):
+        """(Re)starts the countdown if nothing is holding it back, else
+        stops it. QTimer.start() on an already-running timer just resets
+        its countdown, which is exactly what manual next/prev navigation
+        wants too, so this single method covers both cases."""
+        if self._timer_should_run():
             self.timer.start(self.interval_ms)
-            self.pause_label.hide()
+        else:
+            self.timer.stop()
+
+    def _check_active_hours(self):
+        if self.active_hours is None:
+            return
+        start, end = self.active_hours
+        now = datetime.now().time()
+        active = (start <= now <= end) if start <= end else (now >= start or now <= end)
+        if active == (not self.blanked):
+            return
+        self.blanked = not active
+        self.blank_overlay.setVisible(self.blanked)
+        if self.blanked:
+            self.blank_overlay.raise_()
+        self._update_timer_state()
 
     # -- display ----------------------------------------------------------
 
@@ -214,12 +264,16 @@ class SlideshowWindow(QWidget):
             self._fade_phase = None
 
     def _show_entry(self, entry: PhotoEntry):
-        pixmap = self._pixmap_cache.get(entry.path)
-        if pixmap is None and entry.path not in self._inflight_preloads:
-            pixmap = load_pixmap(entry.path)
-            self._pixmap_cache[entry.path] = pixmap
+        display_path = _display_path(entry)
+        pixmap = self._pixmap_cache.get(display_path)
+        if pixmap is None and display_path not in self._inflight_preloads:
+            pixmap = load_pixmap(display_path)
+            self._pixmap_cache[display_path] = pixmap
         self._apply_pixmap(pixmap)
         self._update_caption(entry)
+        self.video_badge.setVisible(entry.is_video)
+        if entry.is_video:
+            self._position_video_badge()
 
     def _apply_pixmap(self, pixmap: QPixmap | None):
         if pixmap is None:
@@ -253,17 +307,19 @@ class SlideshowWindow(QWidget):
     # -- preloading ---------------------------------------------------------
 
     def _preload(self, entry: PhotoEntry):
-        if entry.path in self._pixmap_cache or entry.path in self._inflight_preloads:
+        display_path = _display_path(entry)
+        if display_path in self._pixmap_cache or display_path in self._inflight_preloads:
             return
-        self._inflight_preloads.add(entry.path)
-        self.thread_pool.start(_PreloadTask(entry.path, self._preload_signal))
+        self._inflight_preloads.add(display_path)
+        self.thread_pool.start(_PreloadTask(display_path, self._preload_signal))
 
     def _on_preloaded(self, path: str, pixmap: QPixmap | None):
         self._inflight_preloads.discard(path)
         self._pixmap_cache[path] = pixmap
         if len(self._pixmap_cache) > PRELOAD_CACHE_SIZE:
             oldest = next(iter(self._pixmap_cache))
-            if oldest != getattr(self.current_entry, "path", None):
+            current = getattr(self, "current_entry", None)
+            if oldest != (_display_path(current) if current else None):
                 del self._pixmap_cache[oldest]
 
     # -- Qt events ------------------------------------------------------
@@ -271,10 +327,15 @@ class SlideshowWindow(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.image_label.setGeometry(self.rect())
-        if self.image_label.pixmap():
-            self._apply_pixmap(self._pixmap_cache.get(getattr(self.current_entry, "path", None)))
+        self.blank_overlay.setGeometry(self.rect())
+        if self.blanked:
+            self.blank_overlay.raise_()
+        current = getattr(self, "current_entry", None)
+        if self.image_label.pixmap() and current:
+            self._apply_pixmap(self._pixmap_cache.get(_display_path(current)))
         self._position_caption()
         self._position_pause_indicator()
+        self._position_video_badge()
 
     def _position_caption(self):
         self.caption_label.adjustSize()
@@ -287,6 +348,15 @@ class SlideshowWindow(QWidget):
         margin = 24
         self.pause_label.move(self.width() - self.pause_label.width() - margin, margin)
         self.pause_label.raise_()
+
+    def _position_video_badge(self):
+        self.video_badge.adjustSize()
+        margin = 24
+        self.video_badge.move(
+            self.width() - self.video_badge.width() - margin,
+            self.height() - self.video_badge.height() - margin,
+        )
+        self.video_badge.raise_()
 
     def keyPressEvent(self, event):
         key = event.key()

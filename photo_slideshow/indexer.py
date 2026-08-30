@@ -4,6 +4,8 @@ repeat launches skip re-reading EXIF/JSON for unchanged files."""
 
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import json
 import os
 import threading
@@ -15,6 +17,7 @@ from pathlib import Path
 from PIL import ExifTags, Image
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v"}
 
 try:
     import pillow_heif
@@ -22,6 +25,13 @@ try:
     pillow_heif.register_heif_opener()
 except ImportError:
     pass
+
+try:
+    import cv2
+
+    _HAVE_CV2 = True
+except ImportError:
+    _HAVE_CV2 = False
 
 
 @dataclass
@@ -34,6 +44,8 @@ class PhotoEntry:
     lon: float | None
     width: int | None = None
     height: int | None = None
+    display_path: str | None = None  # for videos: the extracted still-frame thumbnail; None means use `path`
+    is_video: bool = False
 
     @property
     def taken_dt(self) -> datetime | None:
@@ -45,12 +57,50 @@ def _rational_to_deg(value) -> float:
     return float(d) + float(m) / 60.0 + float(s) / 3600.0
 
 
+def _is_excluded(name: str, patterns: list[str] | None) -> bool:
+    if not patterns:
+        return False
+    lname = name.lower()
+    return any(fnmatch.fnmatch(lname, pattern.lower()) for pattern in patterns)
+
+
 def _image_dimensions(path: Path) -> tuple[int | None, int | None]:
     try:
         with Image.open(path) as img:
             return img.size
     except Exception:
         return None, None
+
+
+def _extract_video_still(path: Path, thumb_dir: Path) -> tuple[int | None, int | None, str | None]:
+    """Extracts a frame ~10% into the video as a JPEG under `thumb_dir`
+    (reused across runs, like the index cache), returning its dimensions
+    and path. Returns (None, None, None) if extraction fails."""
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    thumb_path = thumb_dir / (hashlib.sha1(str(path).encode()).hexdigest() + ".jpg")
+
+    if thumb_path.is_file():
+        dims = _image_dimensions(thumb_path)
+        if dims != (None, None):
+            return dims[0], dims[1], str(thumb_path)
+
+    try:
+        cap = cv2.VideoCapture(str(path))
+        frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        target_frame = int(frame_count * 0.1) if frame_count > 0 else 0
+        cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+        ok, frame = cap.read()
+        if not ok:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ok, frame = cap.read()
+        cap.release()
+        if not ok:
+            return None, None, None
+        cv2.imwrite(str(thumb_path), frame)
+        height, width = frame.shape[:2]
+        return width, height, str(thumb_path)
+    except Exception:
+        return None, None, None
 
 
 def _exif_metadata(path: Path) -> tuple[float | None, float | None, float | None]:
@@ -142,18 +192,36 @@ def _takeout_metadata(image_path: Path, json_title_index: dict[str, Path]) -> tu
     return taken_ts, lat, lon
 
 
+def filter_by_min_size(entries: list[PhotoEntry], min_size: int) -> list[PhotoEntry]:
+    """Drops entries smaller than `min_size` pixels on their shortest side.
+    Entries with unknown dimensions are kept (better to show them than to
+    silently drop something we couldn't measure). `min_size <= 0` disables
+    filtering entirely."""
+    if min_size <= 0:
+        return entries
+    return [
+        e for e in entries
+        if e.width is None or e.height is None or min(e.width, e.height) >= min_size
+    ]
+
+
 def build_index(
     root: Path,
     cache_path: Path,
     rebuild: bool = False,
     progress_cb=None,
     max_workers: int | None = None,
+    exclude_patterns: list[str] | None = None,
+    thumb_cache_dir: Path | None = None,
 ) -> list[PhotoEntry]:
-    """Walks `root` for image files and returns their metadata, reusing
-    `cache_path` (a JSON file) for any file whose size/mtime hasn't changed.
-    Uncached files are processed concurrently (I/O-bound: file opens + EXIF
-    header reads), since this can otherwise be the slow part of a first run
-    against a large library."""
+    """Walks `root` for image (and, if OpenCV is installed and
+    `thumb_cache_dir` given, video) files and returns their metadata,
+    reusing `cache_path` (a JSON file) for any file whose size/mtime hasn't
+    changed. Uncached files are processed concurrently (I/O-bound: file
+    opens + EXIF header reads), since this can otherwise be the slow part
+    of a first run against a large library. Directories/files matching
+    `exclude_patterns` (fnmatch globs against the bare name) are skipped
+    entirely, without descending into excluded directories."""
 
     cached: dict[str, dict] = {}
     if not rebuild and cache_path.is_file():
@@ -162,12 +230,17 @@ def build_index(
         except (json.JSONDecodeError, OSError):
             cached = {}
 
-    all_files = [
-        Path(dirpath) / name
-        for dirpath, _dirnames, filenames in os.walk(root)
-        for name in filenames
-        if Path(name).suffix.lower() in IMAGE_EXTENSIONS
-    ]
+    handle_video = _HAVE_CV2 and thumb_cache_dir is not None
+    scan_extensions = IMAGE_EXTENSIONS | (VIDEO_EXTENSIONS if handle_video else set())
+
+    all_files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not _is_excluded(d, exclude_patterns)]
+        for name in filenames:
+            if _is_excluded(name, exclude_patterns):
+                continue
+            if Path(name).suffix.lower() in scan_extensions:
+                all_files.append(Path(dirpath) / name)
     total = len(all_files)
 
     entries: list[PhotoEntry] = []
@@ -178,7 +251,13 @@ def build_index(
         except OSError:
             continue
         prior = cached.get(str(path))
-        if prior and "width" in prior and prior["mtime"] == stat.st_mtime and prior["size"] == stat.st_size:
+        if (
+            prior
+            and "width" in prior
+            and "is_video" in prior
+            and prior["mtime"] == stat.st_mtime
+            and prior["size"] == stat.st_size
+        ):
             entries.append(PhotoEntry(**prior))
         else:
             to_process.append((path, stat))
@@ -195,9 +274,11 @@ def build_index(
             title_index = _load_json_title_index(parent)
             json_title_index_cache[parent] = title_index  # dict assignment is GIL-atomic; a rare duplicate load across threads is harmless
 
+        is_video = path.suffix.lower() in VIDEO_EXTENSIONS
+
         taken_ts, lat, lon = _takeout_metadata(path, title_index)
 
-        if taken_ts is None or lat is None:
+        if not is_video and (taken_ts is None or lat is None):
             exif_ts, exif_lat, exif_lon = _exif_metadata(path)
             taken_ts = taken_ts or exif_ts
             lat = lat if lat is not None else exif_lat
@@ -206,11 +287,16 @@ def build_index(
         if taken_ts is None:
             taken_ts = stat.st_mtime
 
-        width, height = _image_dimensions(path)
+        if is_video:
+            width, height, display_path = _extract_video_still(path, thumb_cache_dir)
+        else:
+            width, height = _image_dimensions(path)
+            display_path = None
 
         return PhotoEntry(
             path=str(path), mtime=stat.st_mtime, size=stat.st_size,
             taken_ts=taken_ts, lat=lat, lon=lon, width=width, height=height,
+            display_path=display_path, is_video=is_video,
         )
 
     if to_process:

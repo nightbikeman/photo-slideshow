@@ -1,0 +1,141 @@
+import json
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from photo_slideshow import indexer
+from photo_slideshow.indexer import PhotoEntry, build_index, filter_by_min_size
+
+try:
+    import cv2
+    import numpy as np
+
+    HAVE_CV2 = True
+except ImportError:
+    HAVE_CV2 = False
+
+
+def _by_name(entries: list[PhotoEntry], name: str) -> PhotoEntry:
+    return next(e for e in entries if Path(e.path).name == name)
+
+
+def test_exif_extraction(tmp_photo_dir, tmp_path):
+    entries = build_index(tmp_photo_dir, tmp_path / "cache.json", rebuild=True)
+    entry = _by_name(entries, "IMG_0001.jpg")
+
+    assert entry.taken_dt.isoformat() == "2018-05-20T14:30:00"
+    assert entry.lat == pytest.approx(48.858, abs=1e-3)
+    assert entry.lon == pytest.approx(2.351, abs=1e-3)
+    assert (entry.width, entry.height) == (800, 600)
+
+
+def test_takeout_json_extraction(tmp_photo_dir, tmp_path):
+    entries = build_index(tmp_photo_dir, tmp_path / "cache.json", rebuild=True)
+    entry = _by_name(entries, "IMG_0002.jpg")
+
+    assert entry.taken_ts == 1500000000.0
+    assert entry.lat == 35.6812
+    assert entry.lon == 139.7671
+    assert (entry.width, entry.height) == (640, 480)
+
+
+def test_no_metadata_falls_back_to_mtime(tmp_photo_dir, tmp_path):
+    entries = build_index(tmp_photo_dir, tmp_path / "cache.json", rebuild=True)
+    entry = _by_name(entries, "IMG_0003.jpg")
+
+    mtime = (tmp_photo_dir / "IMG_0003.jpg").stat().st_mtime
+    assert entry.taken_ts == pytest.approx(mtime, abs=1.0)
+    assert entry.lat is None and entry.lon is None
+    assert (entry.width, entry.height) == (400, 300)
+
+
+def test_cache_reuse_skips_reprocessing(tmp_photo_dir, tmp_path):
+    cache_path = tmp_path / "cache.json"
+    build_index(tmp_photo_dir, cache_path, rebuild=True)
+
+    with patch.object(indexer, "_exif_metadata", wraps=indexer._exif_metadata) as spy:
+        entries = build_index(tmp_photo_dir, cache_path, rebuild=False)
+        assert spy.call_count == 0
+    assert len(entries) == 3
+
+
+def test_cache_schema_upgrade_reprocesses(tmp_photo_dir, tmp_path):
+    """A cache written before `width`/`is_video` existed should be
+    transparently reprocessed, not trusted as-is (regression test for the
+    auto-upgrade mechanism used when PhotoEntry gained new fields)."""
+    cache_path = tmp_path / "cache.json"
+    build_index(tmp_photo_dir, cache_path, rebuild=True)
+
+    old_schema = json.loads(cache_path.read_text())
+    for entry in old_schema:
+        del entry["width"], entry["height"], entry["display_path"], entry["is_video"]
+    cache_path.write_text(json.dumps(old_schema))
+
+    entries = build_index(tmp_photo_dir, cache_path, rebuild=False)
+    assert all(e.width is not None for e in entries)
+
+
+def test_min_size_filtering(tmp_photo_dir, tmp_path):
+    entries = build_index(tmp_photo_dir, tmp_path / "cache.json", rebuild=True)
+
+    assert {Path(e.path).name for e in filter_by_min_size(entries, 0)} == {
+        "IMG_0001.jpg", "IMG_0002.jpg", "IMG_0003.jpg",
+    }
+    assert {Path(e.path).name for e in filter_by_min_size(entries, 500)} == {"IMG_0001.jpg"}
+    assert filter_by_min_size(entries, 900) == []
+
+
+def test_exclude_patterns_prune_directories(tmp_photo_dir, tmp_path, monkeypatch):
+    trash_dir = tmp_photo_dir / "Trash"
+    trash_dir.mkdir()
+    (tmp_photo_dir / "IMG_0001.jpg").rename(trash_dir / "IMG_0001.jpg")
+    (tmp_photo_dir / "IMG_0002.jpg.json").unlink()
+    (tmp_photo_dir / "Screenshot_weird.jpg").write_bytes((tmp_photo_dir / "IMG_0003.jpg").read_bytes())
+
+    stat_calls = []
+    real_stat = Path.stat
+
+    def spy_stat(self, *args, **kwargs):
+        stat_calls.append(self)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", spy_stat)
+
+    entries = build_index(
+        tmp_photo_dir, tmp_path / "cache.json", rebuild=True,
+        exclude_patterns=["Trash", "Screenshot*"],
+    )
+
+    names = {Path(e.path).name for e in entries}
+    assert names == {"IMG_0002.jpg", "IMG_0003.jpg"}
+    assert not any(p.name == "IMG_0001.jpg" for p in stat_calls), (
+        "excluded directory should be pruned from os.walk, not just filtered after stat()"
+    )
+
+
+@pytest.mark.skipif(not HAVE_CV2, reason="opencv-python-headless not installed")
+def test_video_still_extraction(tmp_photo_dir, tmp_path):
+    video_path = tmp_photo_dir / "clip.mp4"
+    writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 10, (320, 240))
+    for i in range(20):
+        writer.write(np.full((240, 320, 3), (i * 10) % 255, dtype=np.uint8))
+    writer.release()
+
+    thumbs = tmp_path / "thumbs"
+    entries = build_index(
+        tmp_photo_dir, tmp_path / "cache.json", rebuild=True, thumb_cache_dir=thumbs,
+    )
+    entry = _by_name(entries, "clip.mp4")
+
+    assert entry.is_video is True
+    assert entry.display_path is not None
+    assert Path(entry.display_path).is_file()
+    assert (entry.width, entry.height) == (320, 240)
+
+
+def test_no_video_extension_scanned_without_cv2_or_thumb_dir(tmp_photo_dir, tmp_path):
+    (tmp_photo_dir / "clip.mp4").write_bytes(b"not a real video")
+    entries = build_index(tmp_photo_dir, tmp_path / "cache.json", rebuild=True)
+    assert "clip.mp4" not in {Path(e.path).name for e in entries}

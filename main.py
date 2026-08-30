@@ -6,6 +6,11 @@ date and a reverse-geocoded place name.
 Usage:
     python3 main.py --dir "/path/to/Takeout/Google Photos" --interval 10
 
+Settings can also come from a YAML config file (see config.example.yaml) —
+CLI flags override the config file, which overrides built-in defaults. By
+default ~/.config/photo-slideshow/config.yaml is used if present, even
+without --config.
+
 See README.md for how to get a Takeout export and for all options.
 """
 
@@ -19,24 +24,38 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication
 
 from photo_slideshow.app import SlideshowWindow
-from photo_slideshow.indexer import build_index
+from photo_slideshow.config import load_config, resolve_settings
+from photo_slideshow.indexer import build_index, filter_by_min_size
 
-DEFAULT_CACHE_DIR = Path.home() / ".cache" / "photo-slideshow"
 BASE_USER_AGENT = "photo-slideshow-app/1.0 (+local personal use)"
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dir", required=True, type=Path, help="Folder to scan for photos (recursively).")
-    p.add_argument("--interval", type=float, default=8.0, help="Seconds each photo is shown (default: 8).")
-    p.add_argument("--fade-ms", type=int, default=600, help="Crossfade duration in ms, 0 to disable (default: 600).")
-    p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR, help="Where to cache the photo index and geocode results.")
-    p.add_argument("--rebuild-index", action="store_true", help="Ignore the cached photo index and rescan everything.")
+    p.add_argument("--config", type=str, default=None, help="Path to a YAML config file (default: ~/.config/photo-slideshow/config.yaml if present).")
+    p.add_argument("--dir", default=None, help="Folder to scan for photos (recursively). Required, via CLI or config file.")
+    p.add_argument("--interval", type=float, default=None, help="Seconds each photo is shown (default: 8).")
+    p.add_argument("--fade-ms", type=int, default=None, help="Crossfade duration in ms, 0 to disable (default: 600).")
+    p.add_argument("--cache-dir", default=None, help="Where to cache the photo index and geocode results.")
+    p.add_argument("--rebuild-index", action="store_true", default=None, help="Ignore the cached photo index and rescan everything.")
     p.add_argument(
         "--min-size",
         type=int,
-        default=640,
+        default=None,
         help="Skip photos smaller than this on their shortest side, in pixels (default: 640). Use 0 to disable.",
+    )
+    p.add_argument(
+        "--exclude",
+        action="append",
+        default=None,
+        help="Glob pattern (matched against file/directory names) to skip, e.g. --exclude Trash --exclude 'Screenshot*'. "
+        "Repeatable; adds to any 'exclude' list in the config file.",
+    )
+    p.add_argument(
+        "--active-hours",
+        default=None,
+        help='Only show the slideshow during this window, e.g. "07:00-23:00" (overnight ranges like "20:00-06:00" '
+        "are supported); outside it the screen just goes black. Unset means always active.",
     )
     p.add_argument(
         "--contact",
@@ -55,49 +74,62 @@ def progress_printer(i: int, total: int):
 def main():
     args = parse_args()
 
-    root = args.dir.expanduser()
+    try:
+        config_path = Path(args.config).expanduser() if args.config else None
+        config = load_config(config_path)
+        settings = resolve_settings(args, config)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    root = settings.dir
     if not root.is_dir():
         print(f"error: {root} is not a directory", file=sys.stderr)
         sys.exit(1)
 
-    args.cache_dir.mkdir(parents=True, exist_ok=True)
+    settings.cache_dir.mkdir(parents=True, exist_ok=True)
     index_key = hashlib.sha1(str(root.resolve()).encode()).hexdigest()[:16]
-    index_cache_path = args.cache_dir / f"index-{index_key}.json"
-    geocode_cache_path = args.cache_dir / "geocode-cache.json"
+    index_cache_path = settings.cache_dir / f"index-{index_key}.json"
+    geocode_cache_path = settings.cache_dir / "geocode-cache.json"
 
-    entries = build_index(root, index_cache_path, rebuild=args.rebuild_index, progress_cb=progress_printer)
+    entries = build_index(
+        root,
+        index_cache_path,
+        rebuild=settings.rebuild_index,
+        progress_cb=progress_printer,
+        exclude_patterns=settings.exclude,
+        thumb_cache_dir=settings.cache_dir / "thumbs",
+    )
     print()
 
     if not entries:
         print(f"error: no photos found under {root}", file=sys.stderr)
         sys.exit(1)
 
-    if args.min_size > 0:
-        before = len(entries)
-        entries = [
-            e for e in entries
-            if e.width is None or e.height is None or min(e.width, e.height) >= args.min_size
-        ]
-        skipped = before - len(entries)
-        if skipped:
-            print(f"Skipping {skipped} photo(s) smaller than {args.min_size}px on their shortest side.")
+    before = len(entries)
+    entries = filter_by_min_size(entries, settings.min_size)
+    skipped = before - len(entries)
+    if skipped:
+        print(f"Skipping {skipped} photo(s) smaller than {settings.min_size}px on their shortest side.")
 
     if not entries:
-        print(f"error: no photos at least {args.min_size}px found under {root}", file=sys.stderr)
+        print(f"error: no photos at least {settings.min_size}px found under {root}", file=sys.stderr)
         sys.exit(1)
 
     with_location = sum(1 for e in entries if e.lat is not None)
-    print(f"Loaded {len(entries)} photos ({with_location} with GPS data).")
+    with_video = sum(1 for e in entries if e.is_video)
+    print(f"Loaded {len(entries)} photos ({with_location} with GPS data, {with_video} video stills).")
 
-    user_agent = BASE_USER_AGENT + (f" contact: {args.contact}" if args.contact else "")
+    user_agent = BASE_USER_AGENT + (f" contact: {settings.contact}" if settings.contact else "")
 
     app = QApplication(sys.argv)
     window = SlideshowWindow(
         entries=entries,
-        interval_ms=int(args.interval * 1000),
-        fade_ms=args.fade_ms,
+        interval_ms=int(settings.interval * 1000),
+        fade_ms=settings.fade_ms,
         geocode_cache_path=geocode_cache_path,
         user_agent=user_agent,
+        active_hours=settings.active_hours,
     )
     window.show()
     sys.exit(app.exec())

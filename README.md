@@ -35,9 +35,16 @@ you want new photos to show up.
 
 ```bash
 python3 -m pip install --user -r requirements.txt
-# optional, only needed if your library has HEIC/HEIF photos (e.g. from iPhone):
-python3 -m pip install --user pillow-heif
 ```
+
+Optional, not required to run:
+- `pillow-heif` — if your library has HEIC/HEIF photos (e.g. from iPhone)
+- `opencv-python-headless` — extracts a still frame from `.mp4`/`.mov`/`.m4v`
+  files (Live Photos, video clips) so they show up in the slideshow instead
+  of being skipped
+
+Everything including these optionals, plus the test suite's own dependencies,
+is in `requirements-dev.txt`.
 
 ## 3. Run it
 
@@ -57,16 +64,29 @@ once ever). A photo's caption shows the date immediately and the place name
 fills in a moment later, or omits it entirely if the photo has no GPS data or
 you're offline.
 
+### Config file
+
+Every setting below can also go in a YAML config file instead of a CLI flag
+— see `config.example.yaml`. `~/.config/photo-slideshow/config.yaml` is used
+automatically if present, or point at another one with `--config`. CLI flags
+always override the config file, which overrides the built-in defaults. This
+matters most for the systemd/Ansible setup below: edit the config file and
+restart the service, no need to touch the unit file or re-run Ansible for a
+routine settings change.
+
 ### Options
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--dir` | *required* | Folder to scan recursively for photos |
+| `--config` | `~/.config/photo-slideshow/config.yaml` if present | Path to a YAML config file |
 | `--interval` | `8` | Seconds each photo is shown |
 | `--fade-ms` | `600` | Crossfade duration between photos, `0` to disable |
-| `--cache-dir` | `~/.cache/photo-slideshow` | Where the photo index + geocode cache live |
+| `--cache-dir` | `~/.cache/photo-slideshow` | Where the photo index, geocode cache, and extracted video thumbnails live |
 | `--rebuild-index` | off | Ignore the cached index and rescan every file |
 | `--min-size` | `640` | Skip photos smaller than this on their shortest side (pixels); `0` disables filtering |
+| `--exclude` | none | Glob pattern (matched against file/directory names) to skip, e.g. `--exclude Trash --exclude 'Screenshot*'`. Repeatable; a matched directory is skipped entirely rather than just its contents being filtered out. Adds to the config file's `exclude` list rather than replacing it |
+| `--active-hours` | none (always active) | Only show the slideshow during this window, e.g. `"07:00-23:00"` (overnight ranges like `"20:00-06:00"` work too); outside it the screen just goes black |
 | `--contact` | none | Optional name/email/URL appended to the User-Agent sent to Nominatim, per its usage policy — helps if you ever hit rate-limit issues |
 
 ### Controls
@@ -75,21 +95,25 @@ you're offline.
 - `→` — next photo
 - `←` — previous photo
 - `Space` / `p` — pause/resume (shows a "⏸ Paused" badge while paused)
+- A small "▶" badge appears on video-still entries
 
 ## Running it automatically
 
 ### Option A: systemd --user service (manual)
 
 ```bash
-mkdir -p ~/.config/systemd/user
+mkdir -p ~/.config/systemd/user ~/.config/photo-slideshow
 cp systemd/photo-slideshow.service ~/.config/systemd/user/
-# edit the ExecStart line in there first if ~/Pictures isn't where your photos are
+cp config.example.yaml ~/.config/photo-slideshow/config.yaml   # then edit it — see above
 systemctl --user daemon-reload
 systemctl --user enable --now photo-slideshow.service
 ```
 
 It's tied to `graphical-session.target`, so it starts with your desktop
-session and stops when it ends. Logs: `journalctl --user -u photo-slideshow.service -f`.
+session and stops when it ends. The unit file itself never needs editing —
+all settings live in the config file, so changing one is just
+`systemctl --user restart photo-slideshow.service` after editing it. Logs:
+`journalctl --user -u photo-slideshow.service -f`.
 
 ### Option B: Ansible (installs dependencies + the service)
 
@@ -98,14 +122,19 @@ cd ansible
 ansible-playbook -i inventory.ini install.yml
 ```
 
-This creates a venv in the repo, installs `requirements.txt` into it, and
-templates + enables the systemd unit from Option A for you. Override the
-photo directory, interval, etc. with `-e`:
+This creates a venv in the repo, installs `requirements.txt` into it,
+templates `~/.config/photo-slideshow/config.yaml` and the systemd unit from
+Option A, and enables the service. Override the photo directory, interval,
+excludes, etc. with `-e` — the service is automatically restarted whenever
+the rendered config file changes, so re-running the playbook is all that's
+needed to reconfigure an already-installed instance:
 
 ```bash
 ansible-playbook -i inventory.ini install.yml \
   -e photo_dir=~/Photos/Takeout/"Google Photos" \
   -e slideshow_interval=10 \
+  -e slideshow_active_hours="07:00-23:00" \
+  -e '{"slideshow_exclude": ["Trash", "Screenshots"]}' \
   -e slideshow_contact="you@example.com"
 ```
 
@@ -114,10 +143,26 @@ default it targets `localhost` (the machine you run it from); to deploy to a
 different host, add it to `ansible/inventory.ini` and set
 `photo_slideshow_git_repo` so Ansible knows where to clone the code from.
 
+## Testing
+
+```bash
+python3 -m pip install --user -r requirements-dev.txt
+python3 -m pytest
+```
+
+Covers the EXIF/Takeout metadata extraction, the index cache (including its
+auto-upgrade path when `PhotoEntry` gains new fields — the same mechanism
+that made the `--min-size` rollout painless), exclude-pattern pruning, video
+still extraction, geocoding (mocked network calls), config precedence, and
+the slideshow window's navigation/pause/active-hours/fade-animation state
+machines (headless, via `QT_QPA_PLATFORM=offscreen`).
+
 ## Notes
 
 - Supported image formats: JPEG, PNG, WebP, GIF, BMP, TIFF, and HEIC/HEIF (if
-  `pillow-heif` is installed). Videos in your Takeout export are skipped.
+  `pillow-heif` is installed). Videos (`.mp4`/`.mov`/`.m4v`) are skipped
+  unless `opencv-python-headless` is installed, in which case a still frame
+  is shown (with a "▶" badge) rather than the video actually playing.
 - If a photo has no GPS data, the caption just shows the date. If it has no
   reliable date either, the file's modified time is used as a last resort.
 - Google Takeout sometimes truncates the JSON sidecar's filename for photos

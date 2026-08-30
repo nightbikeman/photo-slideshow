@@ -1,0 +1,42 @@
+# Example photo-slideshow config. Copy to ~/.config/photo-slideshow/config.yaml
+# (the default location main.py looks for) or pass --config /path/to/this.
+#
+# Every key here is optional and matches a CLI flag; CLI flags always win
+# over this file, and this file wins over the built-in defaults. Editing
+# this file and running `systemctl --user restart photo-slideshow` is all
+# that's needed to change settings on a deployed instance.
+
+# Folder to scan recursively for photos. Required, here or via --dir.
+dir: ~/Photos/Takeout/Google Photos
+
+# Seconds each photo is shown.
+interval: 8
+
+# Crossfade duration in ms between photos, 0 to disable.
+fade_ms: 600
+
+# Skip photos smaller than this on their shortest side, in pixels. 0 disables.
+min_size: 640
+
+# Where the photo index + geocode cache + extracted video thumbnails live.
+# cache_dir: ~/.cache/photo-slideshow
+
+# Force a full rescan on every launch instead of using the cache.
+# rebuild_index: false
+
+# Glob patterns (matched against bare file/directory names) to skip.
+# Directories matching a pattern are skipped entirely, without descending
+# into them.
+exclude:
+  - Trash
+  - Screenshots
+  - "WhatsApp*"
+
+# Only show the slideshow during this window; outside it the screen just
+# goes black. Overnight ranges like "20:00-06:00" are supported. Omit (or
+# set to null) to always be active.
+# active_hours: "07:00-23:00"
+
+# Optional contact info (name/email/URL) appended to the User-Agent sent to
+# the OpenStreetMap Nominatim geocoding service, per its usage policy.
+# contact: you@example.com

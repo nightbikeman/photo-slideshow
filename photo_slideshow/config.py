@@ -1,0 +1,83 @@
+"""Settings resolution: CLI args override a YAML config file, which
+overrides hardcoded defaults. Having a config file means a deployed
+instance (systemd/Ansible) can be reconfigured by editing one file and
+restarting the service, instead of re-templating the unit."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+from datetime import time
+from pathlib import Path
+
+import yaml
+
+DEFAULT_CONFIG_PATH = Path.home() / ".config" / "photo-slideshow" / "config.yaml"
+DEFAULT_CACHE_DIR = Path.home() / ".cache" / "photo-slideshow"
+
+
+def load_config(path: Path | None) -> dict:
+    """Reads a YAML config file. A missing file (whether explicitly named
+    or the default path) just yields an empty config, not an error."""
+    candidate = path or DEFAULT_CONFIG_PATH
+    if not candidate.is_file():
+        return {}
+    data = yaml.safe_load(candidate.read_text(encoding="utf-8"))
+    return data or {}
+
+
+def parse_active_hours(spec: str | None) -> tuple[time, time] | None:
+    """Parses "HH:MM-HH:MM" into a (start, end) pair of datetime.time.
+    A range where start > end is treated as spanning midnight."""
+    if not spec:
+        return None
+    try:
+        start_str, end_str = spec.split("-", 1)
+        start = time.fromisoformat(start_str.strip())
+        end = time.fromisoformat(end_str.strip())
+    except ValueError as exc:
+        raise ValueError(f"invalid --active-hours {spec!r}, expected e.g. \"07:00-23:00\"") from exc
+    return start, end
+
+
+@dataclass
+class Settings:
+    dir: Path
+    interval: float = 8.0
+    fade_ms: int = 600
+    cache_dir: Path = field(default_factory=lambda: DEFAULT_CACHE_DIR)
+    rebuild_index: bool = False
+    min_size: int = 640
+    contact: str | None = None
+    exclude: list[str] = field(default_factory=list)
+    active_hours: tuple[time, time] | None = None
+
+
+def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
+    def pick(name: str, default):
+        cli_value = getattr(args, name, None)
+        if cli_value is not None:
+            return cli_value
+        if name in config and config[name] is not None:
+            return config[name]
+        return default
+
+    photo_dir = pick("dir", None)
+    if photo_dir is None:
+        raise ValueError("no photo directory given: pass --dir or set 'dir' in the config file")
+
+    exclude = list(config.get("exclude") or []) + list(args.exclude or [])
+
+    active_hours_spec = pick("active_hours", None)
+
+    return Settings(
+        dir=Path(photo_dir).expanduser(),
+        interval=float(pick("interval", 8.0)),
+        fade_ms=int(pick("fade_ms", 600)),
+        cache_dir=Path(pick("cache_dir", DEFAULT_CACHE_DIR)).expanduser(),
+        rebuild_index=bool(pick("rebuild_index", False)),
+        min_size=int(pick("min_size", 640)),
+        contact=pick("contact", None),
+        exclude=exclude,
+        active_hours=parse_active_hours(active_hours_spec),
+    )
