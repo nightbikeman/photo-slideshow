@@ -44,6 +44,11 @@
     slideshow_exclude: []
     slideshow_active_hours: ""
     slideshow_contact: ""
+    slideshow_download_enabled: true
+    slideshow_download_port: 8420
+    slideshow_download_ttl: 300
+    slideshow_chromecast_name: ""
+    slideshow_chromecast_port: 8421
 
   tasks:
     - name: Create the pictures user

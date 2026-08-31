@@ -91,6 +91,8 @@ routine settings change.
 | `--no-download` | download enabled | Disable the QR-code download link on the `i` overlay |
 | `--download-port` | `8420` | Port for the local-network photo download server |
 | `--download-ttl` | `300` | Seconds a download QR code stays valid; each one also only works once, whichever limit hits first |
+| `--chromecast-name` | none (casting disabled) | Friendly name of a Chromecast on the local network to cast to with the `c` key |
+| `--chromecast-port` | `8421` | Port used to serve the currently-cast photo to the Chromecast |
 
 ### Controls
 
@@ -105,7 +107,38 @@ routine settings change.
   shows a QR code for downloading the original file from another device on
   the same local network (e.g. scan it with a phone) — see below for what
   "local" means here.
+- `c` — cast the current photo to a Chromecast (needs `--chromecast-name`
+  and the `pychromecast` package; see below)
+- `r` — rotate the current photo 90° clockwise (display only, doesn't
+  touch the file on disk); remembered per-photo for the rest of the run,
+  so it stays rotated if that photo comes up again
+- `h` — toggle a help overlay listing all of these
 - A small "▶" badge appears on video-still entries
+- A date shown with a trailing `*` (e.g. "March 5, 2020*") means it's a
+  guess — the file's last-modified time, because neither Takeout JSON nor
+  the photo's own EXIF had a real date. Unmarked dates come from one of
+  those two, both treated as reliable.
+
+### About casting
+
+Pressing `c` sends the current photo — with the same date/location caption
+the local window shows, burned into the image itself — to the named
+Chromecast's own built-in photo viewer via its Default Media Receiver.
+This is **not** screen-mirroring or a video stream: no encoding, no extra
+system dependencies, just a fresh JPEG served over the local network each
+time the slideshow advances (timer or manual `←`/`→`), so the TV follows
+along in lockstep with the local display. Consequences of that approach
+worth knowing: transitions on the TV are a hard cut, not the local
+crossfade, and video entries cast their still frame rather than actually
+playing the video. Press `c` again to stop; the Chromecast returns to its
+idle screen. Requires `pip install pychromecast` (not in the base
+`requirements.txt` — it's optional, see the comments there) and the TV
+already set up and named in the Google Home app.
+
+If the device's name has spaces in it, `-e slideshow_chromecast_name="Back door TV"`
+on the Ansible command line won't work as you'd expect — Ansible's `-e key=value`
+parser splits on whitespace inside the value too, silently truncating it.
+Use the JSON form instead: `-e '{"slideshow_chromecast_name": "Back door TV"}'`.
 
 ### About the QR download link
 

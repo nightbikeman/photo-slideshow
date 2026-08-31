@@ -7,3 +7,4 @@ qrcode>=7.4
 # Optional, not required to run:
 #   pillow-heif        - HEIC/HEIF photo support
 #   opencv-python-headless - video still-frame extraction (Live Photos / clips)
+#   pychromecast        - casting to a Chromecast with the 'c' key

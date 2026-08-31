@@ -29,6 +29,7 @@ def test_exif_extraction(tmp_photo_dir, tmp_path):
     assert entry.lat == pytest.approx(48.858, abs=1e-3)
     assert entry.lon == pytest.approx(2.351, abs=1e-3)
     assert (entry.width, entry.height) == (800, 600)
+    assert entry.date_is_guess is False
 
 
 def test_takeout_json_extraction(tmp_photo_dir, tmp_path):
@@ -39,6 +40,7 @@ def test_takeout_json_extraction(tmp_photo_dir, tmp_path):
     assert entry.lat == 35.6812
     assert entry.lon == 139.7671
     assert (entry.width, entry.height) == (640, 480)
+    assert entry.date_is_guess is False
 
 
 def test_no_metadata_falls_back_to_mtime(tmp_photo_dir, tmp_path):
@@ -49,6 +51,7 @@ def test_no_metadata_falls_back_to_mtime(tmp_photo_dir, tmp_path):
     assert entry.taken_ts == pytest.approx(mtime, abs=1.0)
     assert entry.lat is None and entry.lon is None
     assert (entry.width, entry.height) == (400, 300)
+    assert entry.date_is_guess is True
 
 
 def test_cache_reuse_skips_reprocessing(tmp_photo_dir, tmp_path):
@@ -70,7 +73,7 @@ def test_cache_schema_upgrade_reprocesses(tmp_photo_dir, tmp_path):
 
     old_schema = json.loads(cache_path.read_text())
     for entry in old_schema:
-        del entry["width"], entry["height"], entry["display_path"], entry["is_video"]
+        del entry["width"], entry["height"], entry["display_path"], entry["is_video"], entry["date_is_guess"]
     cache_path.write_text(json.dumps(old_schema))
 
     entries = build_index(tmp_photo_dir, cache_path, rebuild=False)

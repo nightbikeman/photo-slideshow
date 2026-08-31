@@ -54,6 +54,8 @@ class Settings:
     download_enabled: bool = True
     download_port: int = 8420
     download_ttl: float = 300.0
+    chromecast_name: str | None = None
+    chromecast_port: int = 8421
 
 
 def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
@@ -86,4 +88,6 @@ def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
         download_enabled=bool(pick("download_enabled", True)),
         download_port=int(pick("download_port", 8420)),
         download_ttl=float(pick("download_ttl", 300.0)),
+        chromecast_name=pick("chromecast_name", None),
+        chromecast_port=int(pick("chromecast_port", 8421)),
     )

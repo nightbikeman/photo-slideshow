@@ -169,6 +169,75 @@ def test_no_download_server_hides_qr_section(window):
     assert window.qr_label.pixmap() is None or window.qr_label.pixmap().isNull()
 
 
+# -- Chromecast -------------------------------------------------------------
+
+def _entries_with_real_images(tmp_path, n=3) -> list[PhotoEntry]:
+    from PIL import Image
+
+    entries = []
+    for i in range(n):
+        p = tmp_path / f"photo{i}.jpg"
+        Image.new("RGB", (320, 240), color=(i * 10, 0, 0)).save(p)
+        entries.append(PhotoEntry(path=str(p), mtime=0, size=0, taken_ts=1000.0 + i, lat=None, lon=None))
+    return entries
+
+
+def test_c_key_toggles_cast_session(qapp, tmp_path):
+    entries = _entries_with_real_images(tmp_path)
+    mock_session = MagicMock()
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch.object(app_mod, "CastSession", return_value=mock_session):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            chromecast_name="Living Room TV", chromecast_port=0,
+        )
+        try:
+            assert win.cast_session is mock_session
+            _press(win, Qt.Key.Key_C)
+            assert win.casting is True
+            mock_session.start.assert_called_once_with("Living Room TV")
+            mock_session.push.assert_called_once()  # priming push for the currently-shown photo
+
+            _press(win, Qt.Key.Key_C)
+            assert win.casting is False
+            mock_session.stop.assert_called_once()
+        finally:
+            win.close()
+
+
+def test_navigating_while_casting_pushes_each_photo(qapp, tmp_path):
+    entries = _entries_with_real_images(tmp_path)
+    mock_session = MagicMock()
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch.object(app_mod, "CastSession", return_value=mock_session):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            chromecast_name="Living Room TV", chromecast_port=0,
+        )
+        try:
+            _press(win, Qt.Key.Key_C)  # start casting: 1 priming push
+            mock_session.push.reset_mock()
+
+            _press(win, Qt.Key.Key_Right)
+            _press(win, Qt.Key.Key_Right)
+            assert mock_session.push.call_count == 2
+            for call in mock_session.push.call_args_list:
+                assert isinstance(call.args[0], (bytes, bytearray))
+        finally:
+            win.close()
+
+
+def test_no_chromecast_name_means_no_session(window):
+    """The `window` fixture doesn't pass chromecast_name."""
+    assert window.cast_session is None
+    _press(window, Qt.Key.Key_C)  # must not crash
+    assert window.casting is False
+
+
 # -- fade state machine --------------------------------------------------
 
 def test_rapid_next_photo_during_fade_does_not_crash(qapp, tmp_path):
@@ -223,6 +292,65 @@ def test_active_hours_blanks_and_composes_with_pause(qapp, tmp_path):
 def test_no_active_hours_never_blanks(window):
     window._check_active_hours()
     assert window.blanked is False
+    assert window.timer.isActive() is True
+
+
+# -- date marker ------------------------------------------------------------
+
+def test_caption_marks_guessed_dates():
+    guessed = PhotoEntry(path="/x.jpg", mtime=0, size=0, taken_ts=1000.0, lat=None, lon=None, date_is_guess=True)
+    real = PhotoEntry(path="/y.jpg", mtime=0, size=0, taken_ts=1000.0, lat=None, lon=None, date_is_guess=False)
+
+    assert app_mod._format_date(guessed).endswith("*")
+    assert not app_mod._format_date(real).endswith("*")
+    assert app_mod._format_date(guessed).rstrip("*") == app_mod._format_date(real)
+
+
+# -- rotation ---------------------------------------------------------------
+
+def test_r_key_rotates_and_persists_per_photo(qapp, tmp_path):
+    entries = _entries_with_real_images(tmp_path)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+        )
+        try:
+            entry = win.current_entry
+            unrotated = win.image_label.pixmap()
+            assert unrotated.width() > unrotated.height(), "fixture image is landscape"
+
+            _press(win, Qt.Key.Key_R)
+            assert win.rotation_by_path[entry.path] == 90
+            rotated = win.image_label.pixmap()
+            assert rotated.height() > rotated.width(), "90 deg rotation should flip landscape to portrait"
+
+            _press(win, Qt.Key.Key_R)
+            _press(win, Qt.Key.Key_R)
+            _press(win, Qt.Key.Key_R)
+            assert win.rotation_by_path[entry.path] == 0, "four 90 deg turns should return to the start"
+
+            # rotation persists per-photo even after navigating away and back
+            _press(win, Qt.Key.Key_R)
+            win._advance(entries[1], animate=False)
+            win._advance(entry, animate=False)
+            assert win.rotation_by_path[entry.path] == 90
+        finally:
+            win.close()
+
+
+# -- help overlay -------------------------------------------------------------
+
+def test_h_key_toggles_help_and_pauses_timer(window):
+    assert window.help_label.isVisible() is False
+    _press(window, Qt.Key.Key_H)
+    assert window.help_label.isVisible() is True
+    assert window.timer.isActive() is False
+    assert "cast current photo" in window.help_label.text()
+
+    _press(window, Qt.Key.Key_H)
+    assert window.help_label.isVisible() is False
     assert window.timer.isActive() is True
 
 

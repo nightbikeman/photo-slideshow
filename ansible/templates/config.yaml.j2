@@ -7,7 +7,12 @@
   'fade_ms': slideshow_fade_ms,
   'min_size': slideshow_min_size,
   'exclude': slideshow_exclude,
+  'download_enabled': slideshow_download_enabled,
+  'download_port': slideshow_download_port,
+  'download_ttl': slideshow_download_ttl,
+  'chromecast_port': slideshow_chromecast_port,
 } %}
 {% if slideshow_active_hours %}{% set _ = config.update({'active_hours': slideshow_active_hours}) %}{% endif %}
 {% if slideshow_contact %}{% set _ = config.update({'contact': slideshow_contact}) %}{% endif %}
+{% if slideshow_chromecast_name %}{% set _ = config.update({'chromecast_name': slideshow_chromecast_name}) %}{% endif %}
 {{ config | to_nice_yaml(indent=2) }}

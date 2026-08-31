@@ -46,10 +46,17 @@ class PhotoEntry:
     height: int | None = None
     display_path: str | None = None  # for videos: the extracted still-frame thumbnail; None means use `path`
     is_video: bool = False
+    date_is_guess: bool = False  # True when neither Takeout JSON nor EXIF had a date, so file mtime was used instead
 
     @property
     def taken_dt(self) -> datetime | None:
         return datetime.fromtimestamp(self.taken_ts) if self.taken_ts else None
+
+    @property
+    def display_source(self) -> str:
+        """The actual image file to render: a video's extracted
+        still-frame thumbnail if it has one, else the entry's own path."""
+        return self.display_path or self.path
 
 
 def _rational_to_deg(value) -> float:
@@ -307,6 +314,7 @@ def build_index(
                 prior
                 and "width" in prior
                 and "is_video" in prior
+                and "date_is_guess" in prior
                 and prior["mtime"] == stat.st_mtime
                 and prior["size"] == stat.st_size
             ):
@@ -333,7 +341,8 @@ def build_index(
             lat = lat if lat is not None else exif_lat
             lon = lon if lon is not None else exif_lon
 
-        if taken_ts is None:
+        date_is_guess = taken_ts is None
+        if date_is_guess:
             taken_ts = stat.st_mtime
 
         if is_video:
@@ -345,7 +354,7 @@ def build_index(
         return PhotoEntry(
             path=str(path), mtime=stat.st_mtime, size=stat.st_size,
             taken_ts=taken_ts, lat=lat, lon=lon, width=width, height=height,
-            display_path=display_path, is_video=is_video,
+            display_path=display_path, is_video=is_video, date_is_guess=date_is_guess,
         )
 
     if to_process:

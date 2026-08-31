@@ -49,3 +49,11 @@ exclude:
 # download_enabled: true
 # download_port: 8420
 # download_ttl: 300
+
+# Press 'c' to cast the current photo (with a burned-in date/location
+# caption) to a Chromecast on the local network. Needs the `pychromecast`
+# package installed; unset (or missing package) means 'c' just reports
+# casting isn't available. Use the Chromecast's friendly name as it
+# appears in the Google Home app.
+# chromecast_name: "Living Room TV"
+# chromecast_port: 8421

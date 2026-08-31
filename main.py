@@ -82,6 +82,17 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Seconds a download QR code stays valid before expiring (default: 300). Each link also only works once.",
     )
+    p.add_argument(
+        "--chromecast-name",
+        default=None,
+        help="Friendly name of a Chromecast on the local network to cast to with the 'c' key. Unset disables casting.",
+    )
+    p.add_argument(
+        "--chromecast-port",
+        type=int,
+        default=None,
+        help="Port used to serve the currently-cast photo to the Chromecast (default: 8421).",
+    )
     return p.parse_args()
 
 
@@ -152,6 +163,8 @@ def main():
         download_enabled=settings.download_enabled,
         download_port=settings.download_port,
         download_ttl=settings.download_ttl,
+        chromecast_name=settings.chromecast_name,
+        chromecast_port=settings.chromecast_port,
     )
     window.show()
     sys.exit(app.exec())

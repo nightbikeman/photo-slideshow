@@ -10,20 +10,40 @@ from pathlib import Path
 import qrcode
 from PIL import Image, ImageOps
 from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, QRunnable, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QImage, QPixmap, QTransform
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
+from .chromecast import CastSession, render_captioned_image
+from .chromecast import _HAVE_PYCHROMECAST as HAVE_PYCHROMECAST
 from .download_server import DownloadServer
 from .geocode import Geocoder, cache_key
 from .indexer import PhotoEntry, read_exif_dump
 
 PRELOAD_CACHE_SIZE = 4
 
+HELP_TEXT = """Keyboard shortcuts
+
+→          next photo
+←          previous photo
+Space / p  pause / resume
+r          rotate current photo 90° clockwise
+i          toggle photo info (EXIF + QR download code)
+c          cast current photo to Chromecast
+h          toggle this help
+Esc / q    quit"""
+
 
 def _display_path(entry: PhotoEntry) -> str:
-    """The actual image file to render for an entry: a video's extracted
-    still-frame thumbnail if it has one, else the entry's own path."""
-    return entry.display_path or entry.path
+    return entry.display_source
+
+
+def _format_date(entry: PhotoEntry) -> str:
+    """Human-readable date, with a trailing '*' when it's a guess (file
+    mtime, because neither Takeout JSON nor EXIF had a real date)."""
+    if not entry.taken_dt:
+        return ""
+    date_str = f"{entry.taken_dt.strftime('%B')} {entry.taken_dt.day}, {entry.taken_dt.year}"
+    return f"{date_str}*" if entry.date_is_guess else date_str
 
 
 def pil_to_qpixmap(img: Image.Image) -> QPixmap:
@@ -109,6 +129,8 @@ class SlideshowWindow(QWidget):
         download_enabled: bool = True,
         download_port: int = 8420,
         download_ttl: float = 300.0,
+        chromecast_name: str | None = None,
+        chromecast_port: int = 8421,
     ):
         super().__init__()
         self.setWindowTitle("Photo Slideshow")
@@ -127,9 +149,17 @@ class SlideshowWindow(QWidget):
             except OSError:
                 self.download_server = None  # e.g. port already in use - QR section just won't appear
 
+        self.chromecast_name = chromecast_name
+        self.casting = False
+        self.cast_session: CastSession | None = None
+        if chromecast_name and HAVE_PYCHROMECAST:
+            self.cast_session = CastSession(chromecast_port)
+            self.cast_session.status_changed.connect(self._on_cast_status)
+
         self.playlist = Playlist(entries)
         self.history: list[PhotoEntry] = []
         self.hist_pos = -1
+        self.rotation_by_path: dict[str, int] = {}
 
         self.geocoder = Geocoder(geocode_cache_path, user_agent)
         self.geocoder.resolved.connect(self._on_geocode_resolved)
@@ -166,6 +196,22 @@ class SlideshowWindow(QWidget):
             "padding: 6px 10px; font-size: 16px; font-weight: bold; border-radius: 6px;"
         )
         self.video_badge.hide()
+
+        self.cast_badge = QLabel(self)
+        self.cast_badge.setStyleSheet(
+            "color: white; background-color: rgba(0, 0, 0, 160); "
+            "padding: 10px 18px; font-size: 16px; font-weight: bold; border-radius: 6px;"
+        )
+        self.cast_badge.hide()
+
+        self.help_visible = False
+        self.help_label = QLabel(HELP_TEXT, self)
+        self.help_label.setStyleSheet(
+            "color: white; background-color: rgba(0, 0, 0, 210); "
+            "padding: 24px 32px; font-size: 16px; font-family: monospace; border-radius: 8px;"
+        )
+        self.help_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.help_label.hide()
 
         self.blank_overlay = QWidget(self)
         self.blank_overlay.setStyleSheet("background-color: black;")
@@ -263,10 +309,57 @@ class SlideshowWindow(QWidget):
             self.exif_panel.hide()
         self._update_timer_state()
 
+    def toggle_cast(self):
+        if self.cast_session is None:
+            self._flash_cast_badge(
+                "Casting not available"
+                if not HAVE_PYCHROMECAST
+                else "Casting not configured (no --chromecast-name)"
+            )
+            return
+        self.casting = not self.casting
+        if self.casting:
+            self.cast_session.start(self.chromecast_name)
+            entry = getattr(self, "current_entry", None)
+            if entry is not None:
+                self._push_to_cast(entry)
+        else:
+            self.cast_session.stop()
+
+    def _on_cast_status(self, status: str):
+        self.cast_badge.setText(status)
+        self._position_cast_badge()
+        self.cast_badge.show()
+        if status == "Casting stopped":
+            self.cast_badge.hide()
+
+    def _flash_cast_badge(self, text: str):
+        self.cast_badge.setText(text)
+        self._position_cast_badge()
+        self.cast_badge.show()
+        QTimer.singleShot(3000, self.cast_badge.hide)
+
+    def _push_to_cast(self, entry: PhotoEntry):
+        if self.cast_session is None or not self.casting:
+            return
+        date_str = _format_date(entry)
+        place = self.geocoder.lookup(entry.lat, entry.lon) if entry.lat is not None and entry.lon is not None else None
+        caption = "  ·  ".join(p for p in (place, date_str) if p)
+        self.cast_session.push(render_captioned_image(entry, caption))
+
+    def toggle_help(self):
+        self.help_visible = not self.help_visible
+        self.help_label.setVisible(self.help_visible)
+        if self.help_visible:
+            self._position_help()
+        self._update_timer_state()
+
     # -- scheduling -------------------------------------------------------
 
     def _timer_should_run(self) -> bool:
-        return not self.timer_paused and not self.blanked and not self.exif_visible
+        return (
+            not self.timer_paused and not self.blanked and not self.exif_visible and not self.help_visible
+        )
 
     def _update_timer_state(self):
         """(Re)starts the countdown if nothing is holding it back, else
@@ -340,21 +433,32 @@ class SlideshowWindow(QWidget):
             self._position_video_badge()
         if self.exif_visible:
             self._update_exif_panel()
+        if self.casting:
+            self._push_to_cast(entry)
 
     def _apply_pixmap(self, pixmap: QPixmap | None):
         if pixmap is None:
             self.image_label.setText("(could not load image)")
             self.image_label.setStyleSheet("color: gray; font-size: 20px;")
             return
+        current = getattr(self, "current_entry", None)
+        rotation = self.rotation_by_path.get(current.path, 0) if current else 0
+        if rotation:
+            pixmap = pixmap.transformed(QTransform().rotate(rotation))
         scaled = pixmap.scaled(
             self.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
         )
         self.image_label.setPixmap(scaled)
 
+    def rotate_current(self):
+        entry = getattr(self, "current_entry", None)
+        if entry is None:
+            return
+        self.rotation_by_path[entry.path] = (self.rotation_by_path.get(entry.path, 0) + 90) % 360
+        self._apply_pixmap(self._pixmap_cache.get(_display_path(entry)))
+
     def _update_caption(self, entry: PhotoEntry):
-        date_str = ""
-        if entry.taken_dt:
-            date_str = f"{entry.taken_dt.strftime('%B')} {entry.taken_dt.day}, {entry.taken_dt.year}"
+        date_str = _format_date(entry)
 
         place = None
         if entry.lat is not None and entry.lon is not None:
@@ -381,7 +485,8 @@ class SlideshowWindow(QWidget):
         lines = [
             f"File: {entry.path}",
             f"Dimensions: {entry.width} x {entry.height}" if entry.width else "Dimensions: unknown",
-            f"Taken: {entry.taken_dt.isoformat() if entry.taken_dt else 'unknown'}",
+            f"Taken: {entry.taken_dt.isoformat() if entry.taken_dt else 'unknown'}"
+            + (" (guessed from file date, not EXIF/Takeout)" if entry.date_is_guess else ""),
         ]
         if entry.lat is not None and entry.lon is not None:
             lines.append(f"GPS: {entry.lat:.6f}, {entry.lon:.6f}")
@@ -453,6 +558,13 @@ class SlideshowWindow(QWidget):
         self._position_pause_indicator()
         self._position_video_badge()
         self._position_exif_panel()
+        self._position_cast_badge()
+        self._position_help()
+
+    def _position_help(self):
+        self.help_label.adjustSize()
+        self.help_label.move((self.width() - self.help_label.width()) // 2, (self.height() - self.help_label.height()) // 2)
+        self.help_label.raise_()
 
     def _position_caption(self):
         self.caption_label.adjustSize()
@@ -465,6 +577,12 @@ class SlideshowWindow(QWidget):
         margin = 24
         self.pause_label.move(self.width() - self.pause_label.width() - margin, margin)
         self.pause_label.raise_()
+
+    def _position_cast_badge(self):
+        self.cast_badge.adjustSize()
+        margin = 24
+        self.cast_badge.move(margin, margin)
+        self.cast_badge.raise_()
 
     def _position_video_badge(self):
         self.video_badge.adjustSize()
@@ -492,9 +610,17 @@ class SlideshowWindow(QWidget):
             self.toggle_pause()
         elif key == Qt.Key.Key_I:
             self.toggle_exif()
+        elif key == Qt.Key.Key_C:
+            self.toggle_cast()
+        elif key == Qt.Key.Key_R:
+            self.rotate_current()
+        elif key == Qt.Key.Key_H:
+            self.toggle_help()
 
     def closeEvent(self, event):
         self.geocoder.stop()
         if self.download_server is not None:
             self.download_server.stop()
+        if self.cast_session is not None and self.casting:
+            self.cast_session.stop()
         super().closeEvent(event)
