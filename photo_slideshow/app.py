@@ -10,10 +10,10 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import QGraphicsOpacityEffect, QLabel, QWidget
+from PySide6.QtWidgets import QGraphicsOpacityEffect, QLabel, QScrollArea, QWidget
 
 from .geocode import Geocoder, cache_key
-from .indexer import PhotoEntry
+from .indexer import PhotoEntry, read_exif_dump
 
 PRELOAD_CACHE_SIZE = 4
 
@@ -152,6 +152,21 @@ class SlideshowWindow(QWidget):
         self.blank_overlay.setStyleSheet("background-color: black;")
         self.blank_overlay.hide()
 
+        self.exif_visible = False
+        self.exif_content = QLabel()
+        self.exif_content.setStyleSheet(
+            "color: white; background-color: transparent; padding: 16px; "
+            "font-family: monospace; font-size: 13px;"
+        )
+        self.exif_content.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.exif_content.setWordWrap(True)
+        self.exif_panel = QScrollArea(self)
+        self.exif_panel.setWidget(self.exif_content)
+        self.exif_panel.setWidgetResizable(True)
+        self.exif_panel.setStyleSheet("QScrollArea { background-color: rgba(0, 0, 0, 200); border: none; }")
+        self.exif_panel.viewport().setStyleSheet("background: transparent;")
+        self.exif_panel.hide()
+
         self.fade_anim = QPropertyAnimation(self.opacity_effect, b"opacity")
         self.fade_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
 
@@ -199,10 +214,20 @@ class SlideshowWindow(QWidget):
             self._position_pause_indicator()
         self._update_timer_state()
 
+    def toggle_exif(self):
+        self.exif_visible = not self.exif_visible
+        if self.exif_visible:
+            self._update_exif_panel()
+            self.exif_panel.show()
+            self._position_exif_panel()
+        else:
+            self.exif_panel.hide()
+        self._update_timer_state()
+
     # -- scheduling -------------------------------------------------------
 
     def _timer_should_run(self) -> bool:
-        return not self.timer_paused and not self.blanked
+        return not self.timer_paused and not self.blanked and not self.exif_visible
 
     def _update_timer_state(self):
         """(Re)starts the countdown if nothing is holding it back, else
@@ -274,6 +299,8 @@ class SlideshowWindow(QWidget):
         self.video_badge.setVisible(entry.is_video)
         if entry.is_video:
             self._position_video_badge()
+        if self.exif_visible:
+            self._update_exif_panel()
 
     def _apply_pixmap(self, pixmap: QPixmap | None):
         if pixmap is None:
@@ -303,6 +330,40 @@ class SlideshowWindow(QWidget):
         entry = getattr(self, "current_entry", None)
         if entry and entry.lat is not None and entry.lon is not None and cache_key(entry.lat, entry.lon) == key:
             self._update_caption(entry)
+        if self.exif_visible and entry and entry.lat is not None and entry.lon is not None and cache_key(entry.lat, entry.lon) == key:
+            self._update_exif_panel()
+
+    def _update_exif_panel(self):
+        entry = getattr(self, "current_entry", None)
+        if entry is None:
+            self.exif_content.setText("No photo loaded.")
+            return
+
+        lines = [
+            f"File: {entry.path}",
+            f"Dimensions: {entry.width} x {entry.height}" if entry.width else "Dimensions: unknown",
+            f"Taken: {entry.taken_dt.isoformat() if entry.taken_dt else 'unknown'}",
+        ]
+        if entry.lat is not None and entry.lon is not None:
+            lines.append(f"GPS: {entry.lat:.6f}, {entry.lon:.6f}")
+            place = self.geocoder.lookup(entry.lat, entry.lon)
+            if place:
+                lines.append(f"Location: {place}")
+        else:
+            lines.append("GPS: none")
+        if entry.is_video:
+            lines.append("Video: still frame shown, EXIF not applicable")
+
+        lines.append("")
+        lines.append("EXIF tags:")
+        exif_rows = [] if entry.is_video else read_exif_dump(entry.path)
+        if exif_rows:
+            for name, value in sorted(exif_rows):
+                lines.append(f"  {name}: {value}")
+        else:
+            lines.append("  (none found)")
+
+        self.exif_content.setText("\n".join(lines))
 
     # -- preloading ---------------------------------------------------------
 
@@ -336,6 +397,7 @@ class SlideshowWindow(QWidget):
         self._position_caption()
         self._position_pause_indicator()
         self._position_video_badge()
+        self._position_exif_panel()
 
     def _position_caption(self):
         self.caption_label.adjustSize()
@@ -358,6 +420,11 @@ class SlideshowWindow(QWidget):
         )
         self.video_badge.raise_()
 
+    def _position_exif_panel(self):
+        margin = 40
+        self.exif_panel.setGeometry(margin, margin, self.width() - 2 * margin, self.height() - 2 * margin)
+        self.exif_panel.raise_()
+
     def keyPressEvent(self, event):
         key = event.key()
         if key in (Qt.Key.Key_Escape, Qt.Key.Key_Q):
@@ -368,6 +435,8 @@ class SlideshowWindow(QWidget):
             self.previous_photo()
         elif key in (Qt.Key.Key_Space, Qt.Key.Key_P):
             self.toggle_pause()
+        elif key == Qt.Key.Key_I:
+            self.toggle_exif()
 
     def closeEvent(self, event):
         self.geocoder.stop()

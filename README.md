@@ -95,6 +95,10 @@ routine settings change.
 - `→` — next photo
 - `←` — previous photo
 - `Space` / `p` — pause/resume (shows a "⏸ Paused" badge while paused)
+- `i` — toggle an overlay dumping the current photo's full EXIF data (file
+  path, dimensions, date, GPS, resolved location, every EXIF tag found) —
+  for examining photos, not meant to look nice; auto-advance pauses while
+  it's open and the overlay updates as you navigate with `←`/`→`
 - A small "▶" badge appears on video-still entries
 
 ## Running it automatically

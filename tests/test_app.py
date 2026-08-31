@@ -90,6 +90,24 @@ def test_navigation_while_paused_does_not_resume_timer(window):
     assert window.timer.isActive() is False
 
 
+def test_i_key_toggles_exif_panel_and_pauses_timer(window):
+    assert window.exif_panel.isVisible() is False
+
+    _press(window, Qt.Key.Key_I)
+    assert window.exif_panel.isVisible() is True
+    assert window.timer.isActive() is False
+    assert window.current_entry.path in window.exif_content.text()
+
+    before_text = window.exif_content.text()
+    _press(window, Qt.Key.Key_Right)
+    assert window.exif_content.text() != before_text, "panel should update to the newly-shown photo"
+    assert window.timer.isActive() is False, "still inspecting, should not auto-resume"
+
+    _press(window, Qt.Key.Key_I)
+    assert window.exif_panel.isVisible() is False
+    assert window.timer.isActive() is True
+
+
 # -- fade state machine --------------------------------------------------
 
 def test_rapid_next_photo_during_fade_does_not_crash(qapp, tmp_path):

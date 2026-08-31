@@ -82,6 +82,7 @@
           - "--exclude=.pytest_cache"
           - "--exclude=ansible"
       when: ansible_connection != 'local' and photo_slideshow_git_repo | length == 0
+      register: app_sync
 
     - name: Clone/update the photo-slideshow repo
       ansible.builtin.git:
@@ -89,6 +90,7 @@
         dest: "{{ photo_slideshow_dir }}"
         version: "{{ photo_slideshow_git_version }}"
       when: photo_slideshow_git_repo | length > 0
+      register: app_clone
 
     - name: Install Python dependencies into a virtualenv
       ansible.builtin.pip:
@@ -128,18 +130,24 @@
         scope: user
       when: unit_file.changed
 
+    - name: Determine whether the running service is now stale
+      ansible.builtin.set_fact:
+        photo_slideshow_needs_restart: >-
+          {{ config_file.changed or unit_file.changed
+          or app_sync.changed | default(false) or app_clone.changed | default(false) }}
+
     - name: Enable and start the photo-slideshow service
       ansible.builtin.systemd:
         name: photo-slideshow.service
         enabled: true
         state: started
         scope: user
-      when: enable_service | bool and not (config_file.changed or unit_file.changed)
+      when: enable_service | bool and not photo_slideshow_needs_restart
 
-    - name: Enable and restart the photo-slideshow service (config or unit changed)
+    - name: Enable and restart the photo-slideshow service (code, config, or unit changed)
       ansible.builtin.systemd:
         name: photo-slideshow.service
         enabled: true
         state: restarted
         scope: user
-      when: enable_service | bool and (config_file.changed or unit_file.changed)
+      when: enable_service | bool and photo_slideshow_needs_restart

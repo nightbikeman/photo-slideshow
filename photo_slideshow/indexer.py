@@ -138,6 +138,44 @@ def _exif_metadata(path: Path) -> tuple[float | None, float | None, float | None
     return taken_ts, lat, lon
 
 
+def _format_exif_value(value) -> str:
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="replace").strip("\x00").strip()
+    else:
+        text = str(value)
+    return text if len(text) <= 200 else text[:200] + "…"
+
+
+def read_exif_dump(path: str) -> list[tuple[str, str]]:
+    """Best-effort, human-readable dump of every EXIF tag in an image, read
+    on demand for the "show EXIF" inspection overlay - not used during
+    normal indexing, so it's fine that this re-opens the file."""
+    rows: list[tuple[str, str]] = []
+    try:
+        with Image.open(path) as img:
+            exif = img.getexif()
+            if not exif:
+                return rows
+
+            sub_ifd_tags = {ExifTags.IFD.Exif, ExifTags.IFD.GPSInfo}
+            for tag_id, value in exif.items():
+                if tag_id in sub_ifd_tags:
+                    continue
+                name = ExifTags.TAGS.get(tag_id, str(tag_id))
+                rows.append((name, _format_exif_value(value)))
+
+            for tag_id, value in exif.get_ifd(ExifTags.IFD.Exif).items():
+                name = ExifTags.TAGS.get(tag_id, f"Exif:{tag_id}")
+                rows.append((name, _format_exif_value(value)))
+
+            for tag_id, value in exif.get_ifd(ExifTags.IFD.GPSInfo).items():
+                name = ExifTags.GPSTAGS.get(tag_id, f"GPS:{tag_id}")
+                rows.append((f"GPS {name}", _format_exif_value(value)))
+    except Exception:
+        pass
+    return rows
+
+
 def _load_json_title_index(directory: Path) -> dict[str, Path]:
     """Maps a photo's original filename (per the JSON "title" field) to its
     Takeout sidecar path, for every *.json file directly in `directory`.
