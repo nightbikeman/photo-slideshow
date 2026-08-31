@@ -139,9 +139,28 @@ ansible-playbook -i inventory.ini install.yml \
 ```
 
 See the comments at the top of `ansible/install.yml` for all variables. By
-default it targets `localhost` (the machine you run it from); to deploy to a
-different host, add it to `ansible/inventory.ini` and set
-`photo_slideshow_git_repo` so Ansible knows where to clone the code from.
+default it targets `localhost` (the machine you run it from) and runs the
+venv/service directly out of this checkout, no copying involved.
+
+To deploy to a different host — one with its own desktop session you'll be
+logged into, same as this one; for a headless single-purpose box like a Pi
+see Option C instead — add it under `[photo_slideshow]` in
+`ansible/inventory.ini`:
+
+```ini
+[photo_slideshow]
+localhost ansible_connection=local
+kiwi ansible_user=steve
+```
+
+then run the same command with `-i inventory.ini install.yml` — that host
+needs to already have SSH access + sudo set up. The code reaches it the
+same way Option C's does: rsync'd from this checkout by default (needs
+`ansible-galaxy collection install ansible.posix` and the `rsync` binary on
+both ends) to `~/.local/share/photo-slideshow` there, or set
+`photo_slideshow_git_repo` to a git URL to clone from that instead if you'd
+rather. Everything else — the venv, the config file, the systemd `--user`
+service — is set up the same way as the `localhost` case, just on `kiwi`.
 
 This option (A or B) is for running the slideshow under your own
 already-logged-in desktop session. For a dedicated single-purpose machine

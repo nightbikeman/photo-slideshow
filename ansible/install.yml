@@ -19,16 +19,26 @@
 # playbook with new -e values is all that's needed to reconfigure an
 # already-installed instance.
 #
-# To deploy onto a different host that doesn't already have the repo
-# checked out, set photo_slideshow_git_repo to a git URL and it'll be
-# cloned/updated to photo_slideshow_dir first.
+# To deploy onto a different host (add it to inventory.ini's
+# [photo_slideshow] group first), code gets there one of two ways:
+#   - by default, this local checkout is rsync'd over (needs the `rsync`
+#     binary + the ansible.posix collection: `ansible-galaxy collection
+#     install ansible.posix`)
+#   - or, if you set photo_slideshow_git_repo to a git URL, that's
+#     cloned/updated instead
+# Either way it lands at photo_slideshow_dir (default
+# ~/.local/share/photo-slideshow on a remote host). Running against
+# localhost itself is a special case: no copy happens, the venv/service
+# just run directly out of this checkout.
 
 - name: Install and configure the photo slideshow
   hosts: photo_slideshow
   become: false
 
   vars:
-    photo_slideshow_dir: "{{ (playbook_dir + '/..') | realpath }}"
+    photo_slideshow_dir: >-
+      {{ (playbook_dir + '/..') | realpath if ansible_connection == 'local'
+      else ansible_facts['env']['HOME'] + '/.local/share/photo-slideshow' }}
     photo_slideshow_git_repo: ""
     photo_slideshow_git_version: "main"
     photo_dir: "{{ ansible_facts['env']['HOME'] }}/Pictures"
@@ -59,6 +69,19 @@
           - python3-venv
         state: present
       when: ansible_facts['os_family'] == "Debian"
+
+    - name: Sync the app source to a remote host
+      ansible.posix.synchronize:
+        src: "{{ (playbook_dir + '/..') | realpath }}/"
+        dest: "{{ photo_slideshow_dir }}/"
+        delete: true
+        rsync_opts:
+          - "--exclude=.git"
+          - "--exclude=.venv"
+          - "--exclude=__pycache__"
+          - "--exclude=.pytest_cache"
+          - "--exclude=ansible"
+      when: ansible_connection != 'local' and photo_slideshow_git_repo | length == 0
 
     - name: Clone/update the photo-slideshow repo
       ansible.builtin.git:
