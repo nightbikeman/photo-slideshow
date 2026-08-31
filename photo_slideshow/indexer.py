@@ -243,27 +243,38 @@ def build_index(
                 all_files.append(Path(dirpath) / name)
     total = len(all_files)
 
+    def stat_one(path: Path) -> tuple[Path, os.stat_result | None]:
+        try:
+            return path, path.stat()
+        except OSError:
+            return path, None
+
     entries: list[PhotoEntry] = []
     to_process: list[tuple[Path, os.stat_result]] = []
-    for path in all_files:
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        prior = cached.get(str(path))
-        if (
-            prior
-            and "width" in prior
-            and "is_video" in prior
-            and prior["mtime"] == stat.st_mtime
-            and prior["size"] == stat.st_size
-        ):
-            entries.append(PhotoEntry(**prior))
-        else:
-            to_process.append((path, stat))
-
-    if progress_cb and entries:
-        progress_cb(len(entries), total)
+    stat_workers = max_workers or min(32, (os.cpu_count() or 4) * 4)
+    checked = 0
+    with ThreadPoolExecutor(max_workers=stat_workers) as executor:
+        # stat() is cheap on local disk but round-trips over a network
+        # filesystem (NFS, etc.), so this pass is worth parallelizing too,
+        # not just the EXIF/JSON extraction below - it runs on every
+        # launch, cache hit or not.
+        for path, stat in executor.map(stat_one, all_files):
+            if progress_cb:
+                checked += 1
+                progress_cb(checked, total)
+            if stat is None:
+                continue
+            prior = cached.get(str(path))
+            if (
+                prior
+                and "width" in prior
+                and "is_video" in prior
+                and prior["mtime"] == stat.st_mtime
+                and prior["size"] == stat.st_size
+            ):
+                entries.append(PhotoEntry(**prior))
+            else:
+                to_process.append((path, stat))
 
     json_title_index_cache: dict[Path, dict[str, Path]] = {}
 
