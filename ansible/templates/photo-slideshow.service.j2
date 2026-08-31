@@ -10,6 +10,7 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
+Environment=PYTHONUNBUFFERED=1
 WorkingDirectory={{ photo_slideshow_dir }}
 ExecStart={{ photo_slideshow_dir }}/.venv/bin/python3 {{ photo_slideshow_dir }}/main.py
 Restart=on-failure

@@ -24,6 +24,7 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
+Environment=PYTHONUNBUFFERED=1
 WorkingDirectory=%h/.local/share/photo-slideshow
 ExecStart=%h/.local/share/photo-slideshow/.venv/bin/python3 %h/.local/share/photo-slideshow/main.py
 Restart=on-failure

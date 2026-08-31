@@ -134,12 +134,12 @@
         enabled: true
         state: started
         scope: user
-      when: enable_service | bool and not config_file.changed
+      when: enable_service | bool and not (config_file.changed or unit_file.changed)
 
-    - name: Enable and restart the photo-slideshow service (config changed)
+    - name: Enable and restart the photo-slideshow service (config or unit changed)
       ansible.builtin.systemd:
         name: photo-slideshow.service
         enabled: true
         state: restarted
         scope: user
-      when: enable_service | bool and config_file.changed
+      when: enable_service | bool and (config_file.changed or unit_file.changed)
