@@ -112,8 +112,9 @@ systemctl --user enable --now photo-slideshow.service
 It's tied to `graphical-session.target`, so it starts with your desktop
 session and stops when it ends. The unit file itself never needs editing —
 all settings live in the config file, so changing one is just
-`systemctl --user restart photo-slideshow.service` after editing it. Logs:
-`journalctl --user -u photo-slideshow.service -f`.
+`systemctl --user restart photo-slideshow.service` after editing it. Logs
+(`Environment=PYTHONUNBUFFERED=1` in the unit means they show up live, not
+just on exit): `journalctl --user -u photo-slideshow.service -f`.
 
 ### Option B: Ansible (installs dependencies + the service)
 
@@ -162,6 +163,12 @@ both ends) to `~/.local/share/photo-slideshow` there, or set
 rather. Everything else — the venv, the config file, the systemd `--user`
 service — is set up the same way as the `localhost` case, just on `kiwi`.
 
+(This remote-host path has been run for real against `kiwi`, a Raspberry
+Pi 4 with its own desktop session — worth knowing if you hit a
+first-install slowdown: `pip install`ing PySide6's ~200MB+ wheel onto an SD
+card can spike load high enough that even `systemctl --user status` briefly
+stalls. It clears on its own once the install finishes; it isn't a hang.)
+
 This option (A or B) is for running the slideshow under your own
 already-logged-in desktop session. For a dedicated single-purpose machine
 like a Raspberry Pi with nobody normally logged in, use Option C instead.
@@ -173,6 +180,9 @@ into the slideshow fullscreen — getty autologin on tty1 → `startx` → a
 minimal openbox session → the app — with nobody ever needing to
 interactively log into that account. Built for Raspberry Pi OS **Lite**
 (no desktop) on a Pi 4, though it should work on any Debian/apt machine.
+
+Unlike Option B, this one hasn't been run against real hardware yet — only
+syntax-checked and template-rendered. Treat the first run as the real test.
 
 Prerequisites:
 - SSH access to the device with a sudo-capable admin user (enable SSH and
