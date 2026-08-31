@@ -40,3 +40,12 @@ exclude:
 # Optional contact info (name/email/URL) appended to the User-Agent sent to
 # the OpenStreetMap Nominatim geocoding service, per its usage policy.
 # contact: you@example.com
+
+# The 'i' key's EXIF overlay includes a QR code for downloading the current
+# photo's original file from another device on the same local network (e.g.
+# scan with a phone). Each code is single-use and expires after
+# download_ttl seconds, whichever comes first. Never reachable from the
+# internet on its own - just don't port-forward this port.
+# download_enabled: true
+# download_port: 8420
+# download_ttl: 300

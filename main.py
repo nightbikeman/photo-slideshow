@@ -63,6 +63,25 @@ def parse_args() -> argparse.Namespace:
         help="Optional contact info (name/email/URL) appended to the User-Agent sent to the OpenStreetMap "
         "Nominatim geocoding service, per its usage policy. Not set by default.",
     )
+    p.add_argument(
+        "--no-download",
+        action="store_false",
+        dest="download_enabled",
+        default=None,
+        help="Disable the QR-code download link on the EXIF ('i') overlay. Enabled by default.",
+    )
+    p.add_argument(
+        "--download-port",
+        type=int,
+        default=None,
+        help="Port for the local-network photo download server (default: 8420).",
+    )
+    p.add_argument(
+        "--download-ttl",
+        type=float,
+        default=None,
+        help="Seconds a download QR code stays valid before expiring (default: 300). Each link also only works once.",
+    )
     return p.parse_args()
 
 
@@ -130,6 +149,9 @@ def main():
         geocode_cache_path=geocode_cache_path,
         user_agent=user_agent,
         active_hours=settings.active_hours,
+        download_enabled=settings.download_enabled,
+        download_port=settings.download_port,
+        download_ttl=settings.download_ttl,
     )
     window.show()
     sys.exit(app.exec())

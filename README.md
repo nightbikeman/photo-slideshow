@@ -88,6 +88,9 @@ routine settings change.
 | `--exclude` | none | Glob pattern (matched against file/directory names) to skip, e.g. `--exclude Trash --exclude 'Screenshot*'`. Repeatable; a matched directory is skipped entirely rather than just its contents being filtered out. Adds to the config file's `exclude` list rather than replacing it |
 | `--active-hours` | none (always active) | Only show the slideshow during this window, e.g. `"07:00-23:00"` (overnight ranges like `"20:00-06:00"` work too); outside it the screen just goes black |
 | `--contact` | none | Optional name/email/URL appended to the User-Agent sent to Nominatim, per its usage policy — helps if you ever hit rate-limit issues |
+| `--no-download` | download enabled | Disable the QR-code download link on the `i` overlay |
+| `--download-port` | `8420` | Port for the local-network photo download server |
+| `--download-ttl` | `300` | Seconds a download QR code stays valid; each one also only works once, whichever limit hits first |
 
 ### Controls
 
@@ -98,8 +101,24 @@ routine settings change.
 - `i` — toggle an overlay dumping the current photo's full EXIF data (file
   path, dimensions, date, GPS, resolved location, every EXIF tag found) —
   for examining photos, not meant to look nice; auto-advance pauses while
-  it's open and the overlay updates as you navigate with `←`/`→`
+  it's open and the overlay updates as you navigate with `←`/`→`. It also
+  shows a QR code for downloading the original file from another device on
+  the same local network (e.g. scan it with a phone) — see below for what
+  "local" means here.
 - A small "▶" badge appears on video-still entries
+
+### About the QR download link
+
+Reachable by any device on the same local network as whatever's running the
+slideshow (e.g. a phone on the same WiFi) — never the internet, since
+nothing here does port forwarding or a cloud relay; if you *do* want it
+unreachable even from other devices on the LAN, `--no-download` disables it
+entirely. Each QR code encodes a random, single-use link that also expires
+after `--download-ttl` seconds, whichever comes first — scanning an old
+QR code (or a screenshot of one) won't work a second time or after it's
+expired. There's no login or password beyond the token itself, so treat
+this as a convenience for a trusted home network, not a hardened file
+server.
 
 ## Running it automatically
 

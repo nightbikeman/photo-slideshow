@@ -37,6 +37,7 @@ def window(qapp, tmp_path):
             fade_ms=0,
             geocode_cache_path=tmp_path / "geocode-cache.json",
             user_agent="test-agent/1.0",
+            download_enabled=False,  # most tests here have nothing to do with downloads; see test_download_qr.py-style tests below for that
         )
         yield win
         win.close()
@@ -106,6 +107,66 @@ def test_i_key_toggles_exif_panel_and_pauses_timer(window):
     _press(window, Qt.Key.Key_I)
     assert window.exif_panel.isVisible() is False
     assert window.timer.isActive() is True
+
+
+# -- QR download overlay --------------------------------------------------
+
+def _entries_with_real_files(tmp_path, n=3) -> list[PhotoEntry]:
+    entries = []
+    for i in range(n):
+        p = tmp_path / f"photo{i}.jpg"
+        p.write_bytes(f"fake jpeg {i}".encode())
+        entries.append(PhotoEntry(path=str(p), mtime=0, size=0, taken_ts=1000.0 + i, lat=None, lon=None))
+    return entries
+
+
+def test_i_key_shows_working_download_qr_code(qapp, tmp_path):
+    import urllib.request
+
+    entries = _entries_with_real_files(tmp_path)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            download_enabled=True, download_port=0, download_ttl=60,
+        )
+        try:
+            _press(win, Qt.Key.Key_I)
+            assert win.qr_label.pixmap() is not None and not win.qr_label.pixmap().isNull()
+
+            # issue a fresh token the same way _update_download_qr did, and
+            # fetch it for real to confirm the server actually serves the file
+            token = win.download_server.issue_token(win.current_entry.path, 60)
+            resp = urllib.request.urlopen(f"http://127.0.0.1:{win.download_server.port}/d/{token}", timeout=5)
+            assert resp.read() == Path(win.current_entry.path).read_bytes()
+        finally:
+            win.close()
+
+
+def test_navigating_with_exif_open_issues_fresh_token_per_photo(qapp, tmp_path):
+    entries = _entries_with_real_files(tmp_path)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            download_enabled=True, download_port=0, download_ttl=60,
+        )
+        try:
+            _press(win, Qt.Key.Key_I)
+            first_qr = win.qr_label.pixmap().toImage()
+            _press(win, Qt.Key.Key_Right)
+            second_qr = win.qr_label.pixmap().toImage()
+            assert first_qr != second_qr, "QR code should change for a different photo"
+        finally:
+            win.close()
+
+
+def test_no_download_server_hides_qr_section(window):
+    """The `window` fixture uses download_enabled=False."""
+    _press(window, Qt.Key.Key_I)
+    assert window.qr_label.pixmap() is None or window.qr_label.pixmap().isNull()
 
 
 # -- fade state machine --------------------------------------------------

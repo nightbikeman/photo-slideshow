@@ -7,11 +7,13 @@ import random
 from datetime import datetime, time as dt_time
 from pathlib import Path
 
+import qrcode
 from PIL import Image, ImageOps
 from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import QGraphicsOpacityEffect, QLabel, QScrollArea, QWidget
+from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
+from .download_server import DownloadServer
 from .geocode import Geocoder, cache_key
 from .indexer import PhotoEntry, read_exif_dump
 
@@ -24,6 +26,14 @@ def _display_path(entry: PhotoEntry) -> str:
     return entry.display_path or entry.path
 
 
+def pil_to_qpixmap(img: Image.Image) -> QPixmap:
+    """Converts a Pillow image to a QPixmap via raw RGB bytes."""
+    img = img.convert("RGB")
+    data = img.tobytes("raw", "RGB")
+    qimage = QImage(data, img.width, img.height, img.width * 3, QImage.Format.Format_RGB888)
+    return QPixmap.fromImage(qimage.copy())  # copy(): QImage doesn't own `data`, which goes out of scope on return
+
+
 def load_pixmap(path: str) -> QPixmap | None:
     """Loads an image file as a QPixmap, auto-rotating per EXIF orientation.
     Falls back to Pillow (needed for formats like HEIC that Qt can't decode
@@ -34,10 +44,7 @@ def load_pixmap(path: str) -> QPixmap | None:
 
     try:
         with Image.open(path) as img:
-            img = ImageOps.exif_transpose(img).convert("RGB")
-            data = img.tobytes("raw", "RGB")
-            qimage = QImage(data, img.width, img.height, img.width * 3, QImage.Format.Format_RGB888)
-            return QPixmap.fromImage(qimage.copy())
+            return pil_to_qpixmap(ImageOps.exif_transpose(img))
     except Exception:
         return None
 
@@ -99,6 +106,9 @@ class SlideshowWindow(QWidget):
         geocode_cache_path: Path,
         user_agent: str,
         active_hours: tuple[dt_time, dt_time] | None = None,
+        download_enabled: bool = True,
+        download_port: int = 8420,
+        download_ttl: float = 300.0,
     ):
         super().__init__()
         self.setWindowTitle("Photo Slideshow")
@@ -107,6 +117,15 @@ class SlideshowWindow(QWidget):
         self.interval_ms = interval_ms
         self.active_hours = active_hours
         self.blanked = False
+        self.download_ttl = download_ttl
+
+        self.download_server: DownloadServer | None = None
+        if download_enabled:
+            try:
+                self.download_server = DownloadServer(download_port)
+                self.download_server.start()
+            except OSError:
+                self.download_server = None  # e.g. port already in use - QR section just won't appear
 
         self.playlist = Playlist(entries)
         self.history: list[PhotoEntry] = []
@@ -160,8 +179,28 @@ class SlideshowWindow(QWidget):
         )
         self.exif_content.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.exif_content.setWordWrap(True)
+
+        self.qr_label = QLabel()
+        self.qr_label.setStyleSheet("background-color: transparent;")
+        self.qr_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.qr_caption = QLabel()
+        self.qr_caption.setStyleSheet("color: white; background-color: transparent; font-size: 11px;")
+        self.qr_caption.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.qr_caption.setWordWrap(True)
+        self.qr_caption.setFixedWidth(220)
+
+        qr_container = QWidget()
+        qr_layout = QVBoxLayout(qr_container)
+        qr_layout.addWidget(self.qr_label)
+        qr_layout.addWidget(self.qr_caption)
+
+        exif_container = QWidget()
+        exif_layout = QHBoxLayout(exif_container)
+        exif_layout.addWidget(self.exif_content, 1)
+        exif_layout.addWidget(qr_container, 0, Qt.AlignmentFlag.AlignTop)
+
         self.exif_panel = QScrollArea(self)
-        self.exif_panel.setWidget(self.exif_content)
+        self.exif_panel.setWidget(exif_container)
         self.exif_panel.setWidgetResizable(True)
         self.exif_panel.setStyleSheet("QScrollArea { background-color: rgba(0, 0, 0, 200); border: none; }")
         self.exif_panel.viewport().setStyleSheet("background: transparent;")
@@ -364,6 +403,22 @@ class SlideshowWindow(QWidget):
             lines.append("  (none found)")
 
         self.exif_content.setText("\n".join(lines))
+        self._update_download_qr(entry)
+
+    def _update_download_qr(self, entry: PhotoEntry):
+        if self.download_server is None:
+            self.qr_label.clear()
+            self.qr_caption.clear()
+            return
+        token = self.download_server.issue_token(entry.path, self.download_ttl)
+        url = self.download_server.build_url(token)
+        qr_img = qrcode.make(url).convert("RGB")
+        pixmap = pil_to_qpixmap(qr_img).scaled(
+            220, 220, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+        )
+        minutes = int(self.download_ttl // 60) or 1
+        self.qr_label.setPixmap(pixmap)
+        self.qr_caption.setText(f"Scan to download the original file.\nExpires in {minutes} min or after first use.")
 
     # -- preloading ---------------------------------------------------------
 
@@ -440,4 +495,6 @@ class SlideshowWindow(QWidget):
 
     def closeEvent(self, event):
         self.geocoder.stop()
+        if self.download_server is not None:
+            self.download_server.stop()
         super().closeEvent(event)

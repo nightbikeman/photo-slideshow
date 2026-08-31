@@ -51,6 +51,9 @@ class Settings:
     contact: str | None = None
     exclude: list[str] = field(default_factory=list)
     active_hours: tuple[time, time] | None = None
+    download_enabled: bool = True
+    download_port: int = 8420
+    download_ttl: float = 300.0
 
 
 def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
@@ -80,4 +83,7 @@ def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
         contact=pick("contact", None),
         exclude=exclude,
         active_hours=parse_active_hours(active_hours_spec),
+        download_enabled=bool(pick("download_enabled", True)),
+        download_port=int(pick("download_port", 8420)),
+        download_ttl=float(pick("download_ttl", 300.0)),
     )
