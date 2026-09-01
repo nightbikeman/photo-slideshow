@@ -93,6 +93,19 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Port used to serve the currently-cast photo to the Chromecast (default: 8421).",
     )
+    p.add_argument(
+        "--no-remote-control",
+        action="store_false",
+        dest="remote_control_enabled",
+        default=None,
+        help="Disable the mobile web remote control page. Enabled by default.",
+    )
+    p.add_argument(
+        "--remote-control-port",
+        type=int,
+        default=None,
+        help="Port for the mobile web remote control page (default: 8422).",
+    )
     return p.parse_args()
 
 
@@ -165,6 +178,8 @@ def main():
         download_ttl=settings.download_ttl,
         chromecast_name=settings.chromecast_name,
         chromecast_port=settings.chromecast_port,
+        remote_control_enabled=settings.remote_control_enabled,
+        remote_control_port=settings.remote_control_port,
     )
     window.show()
     sys.exit(app.exec())

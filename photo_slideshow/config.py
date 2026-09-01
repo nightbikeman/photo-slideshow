@@ -56,6 +56,8 @@ class Settings:
     download_ttl: float = 300.0
     chromecast_name: str | None = None
     chromecast_port: int = 8421
+    remote_control_enabled: bool = True
+    remote_control_port: int = 8422
 
 
 def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
@@ -90,4 +92,6 @@ def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
         download_ttl=float(pick("download_ttl", 300.0)),
         chromecast_name=pick("chromecast_name", None),
         chromecast_port=int(pick("chromecast_port", 8421)),
+        remote_control_enabled=bool(pick("remote_control_enabled", True)),
+        remote_control_port=int(pick("remote_control_port", 8422)),
     )

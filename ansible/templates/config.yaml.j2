@@ -11,6 +11,8 @@
   'download_port': slideshow_download_port,
   'download_ttl': slideshow_download_ttl,
   'chromecast_port': slideshow_chromecast_port,
+  'remote_control_enabled': slideshow_remote_control_enabled,
+  'remote_control_port': slideshow_remote_control_port,
 } %}
 {% if slideshow_active_hours %}{% set _ = config.update({'active_hours': slideshow_active_hours}) %}{% endif %}
 {% if slideshow_contact %}{% set _ = config.update({'contact': slideshow_contact}) %}{% endif %}

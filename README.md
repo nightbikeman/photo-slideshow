@@ -93,6 +93,8 @@ routine settings change.
 | `--download-ttl` | `300` | Seconds a download QR code stays valid; each one also only works once, whichever limit hits first |
 | `--chromecast-name` | none (casting disabled) | Friendly name of a Chromecast on the local network to cast to with the `c` key |
 | `--chromecast-port` | `8421` | Port used to serve the currently-cast photo to the Chromecast |
+| `--no-remote-control` | remote control enabled | Disable the mobile web remote control page |
+| `--remote-control-port` | `8422` | Port for the mobile web remote control page |
 
 ### Controls
 
@@ -113,6 +115,8 @@ routine settings change.
   touch the file on disk); remembered per-photo for the rest of the run,
   so it stays rotated if that photo comes up again
 - `h` — toggle a help overlay listing all of these
+- While casting, a QR code near the top-left links to a mobile web remote
+  with buttons for everything above except help — see below
 - A small "▶" badge appears on video-still entries
 - A date shown with a trailing `*` (e.g. "March 5, 2020*") means it's a
   guess — the file's last-modified time, because neither Takeout JSON nor
@@ -139,6 +143,23 @@ If the device's name has spaces in it, `-e slideshow_chromecast_name="Back door 
 on the Ansible command line won't work as you'd expect — Ansible's `-e key=value`
 parser splits on whitespace inside the value too, silently truncating it.
 Use the JSON form instead: `-e '{"slideshow_chromecast_name": "Back door TV"}'`.
+
+### About the web remote control
+
+A small built-in web page — no login, same "trusted home LAN, not a
+hardened server" stance as the download link and casting above — with big
+touch-friendly buttons for every keyboard shortcut except `h`: previous,
+next, pause/resume, rotate, toggle casting, and quit (behind a
+confirmation prompt, since accidentally quitting a kiosk deployment from a
+stray tap on your phone would be annoying). It's on by default at
+`http://<device-ip>:8422/`; disable it with `--no-remote-control` or
+`remote_control_enabled: false`.
+
+Its QR code only appears on the local screen while a cast is active — the
+idea being you're across the room looking at the TV, not standing next to
+the Pi, so that's when you actually want your phone in hand. Nothing
+about the remote page itself requires casting to be configured or active;
+it always works, the QR is just contextual.
 
 ### About the QR download link
 

@@ -53,6 +53,8 @@
     slideshow_download_ttl: 300
     slideshow_chromecast_name: ""
     slideshow_chromecast_port: 8421
+    slideshow_remote_control_enabled: true
+    slideshow_remote_control_port: 8422
     enable_service: true
 
   tasks:

@@ -57,3 +57,10 @@ exclude:
 # appears in the Google Home app.
 # chromecast_name: "Living Room TV"
 # chromecast_port: 8421
+
+# A mobile-friendly web page (buttons for every keyboard shortcut except
+# help) for controlling the slideshow from a phone. Its QR code appears on
+# screen near the cast badge only while actively casting. Same trusted-LAN,
+# no-auth stance as the download link and casting.
+# remote_control_enabled: true
+# remote_control_port: 8422

@@ -38,6 +38,7 @@ def window(qapp, tmp_path):
             geocode_cache_path=tmp_path / "geocode-cache.json",
             user_agent="test-agent/1.0",
             download_enabled=False,  # most tests here have nothing to do with downloads; see test_download_qr.py-style tests below for that
+            remote_control_enabled=False,  # ditto for the remote control server; see the dedicated tests below
         )
         yield win
         win.close()
@@ -130,6 +131,7 @@ def test_i_key_shows_working_download_qr_code(qapp, tmp_path):
             geocode_cache_path=tmp_path / "geocode-cache.json",
             user_agent="test-agent/1.0",
             download_enabled=True, download_port=0, download_ttl=60,
+            remote_control_enabled=False,
         )
         try:
             _press(win, Qt.Key.Key_I)
@@ -152,6 +154,7 @@ def test_navigating_with_exif_open_issues_fresh_token_per_photo(qapp, tmp_path):
             geocode_cache_path=tmp_path / "geocode-cache.json",
             user_agent="test-agent/1.0",
             download_enabled=True, download_port=0, download_ttl=60,
+            remote_control_enabled=False,
         )
         try:
             _press(win, Qt.Key.Key_I)
@@ -192,6 +195,7 @@ def test_c_key_toggles_cast_session(qapp, tmp_path):
             geocode_cache_path=tmp_path / "geocode-cache.json",
             user_agent="test-agent/1.0",
             chromecast_name="Living Room TV", chromecast_port=0,
+            remote_control_enabled=False,
         )
         try:
             assert win.cast_session is mock_session
@@ -217,6 +221,7 @@ def test_navigating_while_casting_pushes_each_photo(qapp, tmp_path):
             geocode_cache_path=tmp_path / "geocode-cache.json",
             user_agent="test-agent/1.0",
             chromecast_name="Living Room TV", chromecast_port=0,
+            remote_control_enabled=False,
         )
         try:
             _press(win, Qt.Key.Key_C)  # start casting: 1 priming push
@@ -238,6 +243,84 @@ def test_no_chromecast_name_means_no_session(window):
     assert window.casting is False
 
 
+# -- remote control ---------------------------------------------------------
+
+def test_remote_command_dispatch_calls_matching_methods(qapp, tmp_path):
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=_entries(), interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+        )
+        try:
+            targets = ["next_photo", "previous_photo", "toggle_pause", "rotate_current", "toggle_cast", "close"]
+            for action, method_name in zip(["next", "prev", "pause", "rotate", "cast", "quit"], targets):
+                with patch.object(win, method_name) as mock_method:
+                    win._on_remote_command(action)
+                    mock_method.assert_called_once()
+        finally:
+            win.close()
+
+
+def test_qr_shown_only_while_casting(qapp, tmp_path):
+    entries = _entries_with_real_images(tmp_path)
+    mock_session = MagicMock()
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch.object(app_mod, "CastSession", return_value=mock_session):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            chromecast_name="Living Room TV", chromecast_port=0,
+            remote_control_enabled=True, remote_control_port=0,
+        )
+        try:
+            assert win.remote_qr_label.isVisible() is False
+
+            _press(win, Qt.Key.Key_C)  # start casting
+            assert win.remote_qr_label.isVisible() is True
+            assert not win.remote_qr_label.pixmap().isNull()
+
+            _press(win, Qt.Key.Key_C)  # stop casting
+            assert win.remote_qr_label.isVisible() is False
+        finally:
+            win.close()
+
+
+def test_remote_control_state_tracks_pause_and_cast(qapp, tmp_path):
+    entries = _entries_with_real_images(tmp_path)
+    mock_session = MagicMock()
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch.object(app_mod, "CastSession", return_value=mock_session):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            chromecast_name="Living Room TV", chromecast_port=0,
+            remote_control_enabled=True, remote_control_port=0,
+        )
+        try:
+            assert win.remote_control.get_state() == {"paused": False, "casting": False, "cast_available": True}
+
+            _press(win, Qt.Key.Key_Space)
+            assert win.remote_control.get_state()["paused"] is True
+            _press(win, Qt.Key.Key_Space)
+            assert win.remote_control.get_state()["paused"] is False
+
+            _press(win, Qt.Key.Key_C)
+            assert win.remote_control.get_state()["casting"] is True
+            _press(win, Qt.Key.Key_C)
+            assert win.remote_control.get_state()["casting"] is False
+        finally:
+            win.close()
+
+
+def test_no_remote_control_does_not_crash(window):
+    """The `window` fixture uses remote_control_enabled=False."""
+    assert window.remote_control is None
+
+
 # -- fade state machine --------------------------------------------------
 
 def test_rapid_next_photo_during_fade_does_not_crash(qapp, tmp_path):
@@ -246,6 +329,7 @@ def test_rapid_next_photo_during_fade_does_not_crash(qapp, tmp_path):
             entries=_entries(10), interval_ms=100_000, fade_ms=200,
             geocode_cache_path=tmp_path / "geocode-cache.json",
             user_agent="test-agent/1.0",
+            remote_control_enabled=False,
         )
         try:
             for _ in range(10):
@@ -265,6 +349,7 @@ def test_active_hours_blanks_and_composes_with_pause(qapp, tmp_path):
             geocode_cache_path=tmp_path / "geocode-cache.json",
             user_agent="test-agent/1.0",
             active_hours=(dt_time(9, 0), dt_time(17, 0)),
+            remote_control_enabled=False,
         )
         try:
             with patch.object(app_mod, "datetime") as mock_dt:
@@ -315,6 +400,7 @@ def test_r_key_rotates_and_persists_per_photo(qapp, tmp_path):
             entries=entries, interval_ms=100_000, fade_ms=0,
             geocode_cache_path=tmp_path / "geocode-cache.json",
             user_agent="test-agent/1.0",
+            remote_control_enabled=False,
         )
         try:
             entry = win.current_entry
@@ -350,6 +436,7 @@ def test_r_key_repushes_rotated_image_while_casting(qapp, tmp_path):
             geocode_cache_path=tmp_path / "geocode-cache.json",
             user_agent="test-agent/1.0",
             chromecast_name="Living Room TV", chromecast_port=0,
+            remote_control_enabled=False,
         )
         try:
             _press(win, Qt.Key.Key_C)  # start casting: 1 priming push
@@ -393,6 +480,7 @@ def test_video_badge_shown_only_for_video_entries(qapp, tmp_path):
             entries=entries, interval_ms=100_000, fade_ms=0,
             geocode_cache_path=tmp_path / "geocode-cache.json",
             user_agent="test-agent/1.0",
+            remote_control_enabled=False,
         )
         try:
             win._advance(entries[0], animate=False)

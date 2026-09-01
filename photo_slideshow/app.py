@@ -18,6 +18,7 @@ from .chromecast import _HAVE_PYCHROMECAST as HAVE_PYCHROMECAST
 from .download_server import DownloadServer
 from .geocode import Geocoder, cache_key
 from .indexer import PhotoEntry, read_exif_dump
+from .remote_control import RemoteControlServer
 
 PRELOAD_CACHE_SIZE = 4
 
@@ -30,7 +31,10 @@ r          rotate current photo 90° clockwise
 i          toggle photo info (EXIF + QR download code)
 c          cast current photo to Chromecast
 h          toggle this help
-Esc / q    quit"""
+Esc / q    quit
+
+While casting, a QR code near the top-left links to a mobile
+web remote with buttons for all of the above except help."""
 
 
 def _display_path(entry: PhotoEntry) -> str:
@@ -131,6 +135,8 @@ class SlideshowWindow(QWidget):
         download_ttl: float = 300.0,
         chromecast_name: str | None = None,
         chromecast_port: int = 8421,
+        remote_control_enabled: bool = True,
+        remote_control_port: int = 8422,
     ):
         super().__init__()
         self.setWindowTitle("Photo Slideshow")
@@ -155,6 +161,16 @@ class SlideshowWindow(QWidget):
         if chromecast_name and HAVE_PYCHROMECAST:
             self.cast_session = CastSession(chromecast_port)
             self.cast_session.status_changed.connect(self._on_cast_status)
+
+        self.remote_control: RemoteControlServer | None = None
+        if remote_control_enabled:
+            try:
+                self.remote_control = RemoteControlServer(remote_control_port)
+                self.remote_control.set_state(cast_available=self.cast_session is not None)
+                self.remote_control.command.connect(self._on_remote_command)
+                self.remote_control.start()
+            except OSError:
+                self.remote_control = None  # e.g. port already in use
 
         self.playlist = Playlist(entries)
         self.history: list[PhotoEntry] = []
@@ -203,6 +219,16 @@ class SlideshowWindow(QWidget):
             "padding: 10px 18px; font-size: 16px; font-weight: bold; border-radius: 6px;"
         )
         self.cast_badge.hide()
+
+        self.remote_qr_label = QLabel(self)
+        self.remote_qr_label.setStyleSheet("background-color: rgba(0, 0, 0, 160); padding: 8px; border-radius: 6px;")
+        self.remote_qr_label.hide()
+        self.remote_qr_caption = QLabel("Scan to remote control", self)
+        self.remote_qr_caption.setStyleSheet(
+            "color: white; background-color: rgba(0, 0, 0, 160); "
+            "padding: 4px 8px; font-size: 11px; border-radius: 4px;"
+        )
+        self.remote_qr_caption.hide()
 
         self.help_visible = False
         self.help_label = QLabel(HELP_TEXT, self)
@@ -298,6 +324,8 @@ class SlideshowWindow(QWidget):
         if self.timer_paused:
             self._position_pause_indicator()
         self._update_timer_state()
+        if self.remote_control is not None:
+            self.remote_control.set_state(paused=self.timer_paused)
 
     def toggle_exif(self):
         self.exif_visible = not self.exif_visible
@@ -318,13 +346,44 @@ class SlideshowWindow(QWidget):
             )
             return
         self.casting = not self.casting
+        if self.remote_control is not None:
+            self.remote_control.set_state(casting=self.casting)
         if self.casting:
             self.cast_session.start(self.chromecast_name)
             entry = getattr(self, "current_entry", None)
             if entry is not None:
                 self._push_to_cast(entry)
+            self._show_remote_qr()
         else:
             self.cast_session.stop()
+            self._hide_remote_qr()
+
+    def _show_remote_qr(self):
+        if self.remote_control is None:
+            return
+        qr_img = qrcode.make(self.remote_control.build_url()).convert("RGB")
+        pixmap = pil_to_qpixmap(qr_img).scaled(
+            140, 140, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+        )
+        self.remote_qr_label.setPixmap(pixmap)
+        self.remote_qr_label.adjustSize()
+        self.remote_qr_label.show()
+        self.remote_qr_caption.show()
+        self._position_remote_qr()
+
+    def _hide_remote_qr(self):
+        self.remote_qr_label.hide()
+        self.remote_qr_caption.hide()
+
+    def _on_remote_command(self, action: str):
+        {
+            "next": self.next_photo,
+            "prev": self.previous_photo,
+            "pause": self.toggle_pause,
+            "rotate": self.rotate_current,
+            "cast": self.toggle_cast,
+            "quit": self.close,
+        }[action]()
 
     def _on_cast_status(self, status: str):
         self.cast_badge.setText(status)
@@ -562,6 +621,7 @@ class SlideshowWindow(QWidget):
         self._position_video_badge()
         self._position_exif_panel()
         self._position_cast_badge()
+        self._position_remote_qr()
         self._position_help()
 
     def _position_help(self):
@@ -586,6 +646,15 @@ class SlideshowWindow(QWidget):
         margin = 24
         self.cast_badge.move(margin, margin)
         self.cast_badge.raise_()
+
+    def _position_remote_qr(self):
+        margin = 24
+        top = margin + (self.cast_badge.height() + 8 if self.cast_badge.isVisible() else 0)
+        self.remote_qr_label.move(margin, top)
+        self.remote_qr_label.raise_()
+        self.remote_qr_caption.adjustSize()
+        self.remote_qr_caption.move(margin, top + self.remote_qr_label.height() + 4)
+        self.remote_qr_caption.raise_()
 
     def _position_video_badge(self):
         self.video_badge.adjustSize()
@@ -626,4 +695,6 @@ class SlideshowWindow(QWidget):
             self.download_server.stop()
         if self.cast_session is not None and self.casting:
             self.cast_session.stop()
+        if self.remote_control is not None:
+            self.remote_control.stop()
         super().closeEvent(event)
