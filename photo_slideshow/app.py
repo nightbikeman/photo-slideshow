@@ -345,7 +345,8 @@ class SlideshowWindow(QWidget):
         date_str = _format_date(entry)
         place = self.geocoder.lookup(entry.lat, entry.lon) if entry.lat is not None and entry.lon is not None else None
         caption = "  ·  ".join(p for p in (place, date_str) if p)
-        self.cast_session.push(render_captioned_image(entry, caption))
+        rotation = self.rotation_by_path.get(entry.path, 0)
+        self.cast_session.push(render_captioned_image(entry, caption, rotation))
 
     def toggle_help(self):
         self.help_visible = not self.help_visible
@@ -456,6 +457,8 @@ class SlideshowWindow(QWidget):
             return
         self.rotation_by_path[entry.path] = (self.rotation_by_path.get(entry.path, 0) + 90) % 360
         self._apply_pixmap(self._pixmap_cache.get(_display_path(entry)))
+        if self.casting:
+            self._push_to_cast(entry)
 
     def _update_caption(self, entry: PhotoEntry):
         date_str = _format_date(entry)

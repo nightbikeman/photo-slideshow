@@ -340,6 +340,33 @@ def test_r_key_rotates_and_persists_per_photo(qapp, tmp_path):
             win.close()
 
 
+def test_r_key_repushes_rotated_image_while_casting(qapp, tmp_path):
+    entries = _entries_with_real_images(tmp_path)
+    mock_session = MagicMock()
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch.object(app_mod, "CastSession", return_value=mock_session):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            chromecast_name="Living Room TV", chromecast_port=0,
+        )
+        try:
+            _press(win, Qt.Key.Key_C)  # start casting: 1 priming push
+            mock_session.push.assert_called_once()
+
+            _press(win, Qt.Key.Key_R)
+            assert mock_session.push.call_count == 2, "rotating while casting should re-push the current photo"
+        finally:
+            win.close()
+
+
+def test_r_key_without_casting_does_not_push(window):
+    """The `window` fixture doesn't configure a Chromecast."""
+    _press(window, Qt.Key.Key_R)  # must not crash with cast_session is None
+    assert window.rotation_by_path[window.current_entry.path] == 90
+
+
 # -- help overlay -------------------------------------------------------------
 
 def test_h_key_toggles_help_and_pauses_timer(window):

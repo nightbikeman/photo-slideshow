@@ -25,13 +25,17 @@ except ImportError:
 MAX_DIMENSION = 1920  # the TV scales regardless; full-res transfer over WiFi just adds latency
 
 
-def render_captioned_image(entry: PhotoEntry, caption: str) -> bytes:
+def render_captioned_image(entry: PhotoEntry, caption: str, rotation: int = 0) -> bytes:
     """Opens the entry's displayable image (a video's still frame, or the
-    photo itself), downscales it, and draws `caption` as a semi-transparent
-    bar across the bottom - baked into the pixels, since the Chromecast is
-    just displaying a static image file with no separate overlay layer."""
+    photo itself), applies `rotation` degrees clockwise (matching the 'r'
+    key's local-display rotation), downscales it, and draws `caption` as a
+    semi-transparent bar across the bottom - baked into the pixels, since
+    the Chromecast is just displaying a static image file with no separate
+    overlay layer."""
     with Image.open(entry.display_source) as img:
         img = img.convert("RGB")
+        if rotation:
+            img = img.rotate(-rotation, expand=True)  # PIL rotates counterclockwise for positive angles
         if max(img.size) > MAX_DIMENSION:
             scale = MAX_DIMENSION / max(img.size)
             img = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))

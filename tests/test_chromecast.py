@@ -35,6 +35,18 @@ def test_render_captioned_image_downscales_oversized_source(tmp_path):
     assert img.size[0] / img.size[1] == pytest.approx(2.0, abs=0.01)
 
 
+def test_render_captioned_image_applies_rotation(tmp_path):
+    photo = tmp_path / "landscape.jpg"
+    Image.new("RGB", (800, 600), color=(50, 100, 150)).save(photo)
+    entry = PhotoEntry(path=str(photo), mtime=0, size=0, taken_ts=None, lat=None, lon=None, width=800, height=600)
+
+    unrotated = Image.open(io.BytesIO(render_captioned_image(entry, "", rotation=0)))
+    rotated = Image.open(io.BytesIO(render_captioned_image(entry, "", rotation=90)))
+
+    assert unrotated.size == (800, 600)
+    assert rotated.size == (600, 800), "90 deg rotation should swap width/height"
+
+
 def test_render_captioned_image_uses_video_still_frame(tmp_path):
     still = tmp_path / "still.jpg"
     Image.new("RGB", (400, 300), color=(1, 2, 3)).save(still)
