@@ -288,6 +288,40 @@ def test_qr_shown_only_while_casting(qapp, tmp_path):
             win.close()
 
 
+def test_remote_qr_repositions_once_cast_badge_appears(qapp, tmp_path):
+    """Regression test for the reported overlap: toggle_cast() shows the QR
+    synchronously, but the cast badge only appears moments later when
+    CastSession's background thread emits its first status update
+    ("Connecting to ..."). The QR must reposition once that arrives instead
+    of assuming the badge stayed hidden - otherwise the newly-appeared
+    badge is drawn right on top of it."""
+    entries = _entries_with_real_images(tmp_path)
+    mock_session = MagicMock()
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch.object(app_mod, "CastSession", return_value=mock_session):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            chromecast_name="Living Room TV", chromecast_port=0,
+            remote_control_enabled=True, remote_control_port=0,
+        )
+        try:
+            _press(win, Qt.Key.Key_C)  # start casting; the mock never emits status_changed on its own
+            assert win.cast_badge.isVisible() is False
+            qr_top_before_badge = win.remote_qr_label.y()
+
+            win._on_cast_status("Connecting to Living Room TV…")  # simulates the background thread's first status
+            assert win.cast_badge.isVisible() is True
+            qr_top_after_badge = win.remote_qr_label.y()
+
+            assert qr_top_after_badge > qr_top_before_badge, "QR should move down once the badge above it appears"
+            assert qr_top_after_badge == 24 + win.cast_badge.height() + 8
+            assert not win.cast_badge.geometry().intersects(win.remote_qr_label.geometry())
+        finally:
+            win.close()
+
+
 def test_remote_control_state_tracks_pause_and_cast(qapp, tmp_path):
     entries = _entries_with_real_images(tmp_path)
     mock_session = MagicMock()

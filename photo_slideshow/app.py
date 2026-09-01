@@ -391,6 +391,7 @@ class SlideshowWindow(QWidget):
         self.cast_badge.show()
         if status == "Casting stopped":
             self.cast_badge.hide()
+        self._position_remote_qr()  # the badge's size just changed (different status text), and the QR stacks beneath it
 
     def _flash_cast_badge(self, text: str):
         self.cast_badge.setText(text)
