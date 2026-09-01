@@ -42,6 +42,7 @@ Optional, not required to run:
 - `opencv-python-headless` — extracts a still frame from `.mp4`/`.mov`/`.m4v`
   files (Live Photos, video clips) so they show up in the slideshow instead
   of being skipped
+- `pychromecast` — casts the current photo to a Chromecast with the `c` key
 
 Everything including these optionals, plus the test suite's own dependencies,
 is in `requirements-dev.txt`.
@@ -300,9 +301,11 @@ python3 -m pytest
 Covers the EXIF/Takeout metadata extraction, the index cache (including its
 auto-upgrade path when `PhotoEntry` gains new fields — the same mechanism
 that made the `--min-size` rollout painless), exclude-pattern pruning, video
-still extraction, geocoding (mocked network calls), config precedence, and
-the slideshow window's navigation/pause/active-hours/fade-animation state
-machines (headless, via `QT_QPA_PLATFORM=offscreen`).
+still extraction, geocoding (mocked network calls), config precedence, the
+slideshow window's navigation/pause/active-hours/fade-animation state
+machines (headless, via `QT_QPA_PLATFORM=offscreen`), the download/cast/
+remote-control embedded HTTP servers (real requests over real sockets, not
+mocked), and casting's caption rendering + rotation handling.
 
 ## Notes
 
@@ -317,3 +320,13 @@ machines (headless, via `QT_QPA_PLATFORM=offscreen`).
   internal `title` field when the direct filename match fails, but a handful
   of mismatches in a very large export are possible — those photos just fall
   back to EXIF or show without a caption.
+
+## Known issues
+
+- The "⏸ Paused" badge's Unicode glyph (U+23F8) doesn't render correctly on
+  Raspberry Pi OS, unlike on a typical desktop Linux install — likely a font
+  coverage gap in whatever Qt falls back to there. Not yet fixed; the video
+  badge ("▶", U+25B6) and cast badge use similarly "exotic" glyphs and may
+  have the same problem, untested. If picking this up: swapping to plain
+  text ("PAUSED") or a font known to cover these glyphs are the two most
+  likely fixes.
