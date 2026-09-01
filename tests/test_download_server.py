@@ -1,4 +1,6 @@
 import base64
+import shutil
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -51,6 +53,60 @@ def test_valid_image_token_serves_landing_page_with_embedded_photo(server, tmp_p
     with pytest.raises(urllib.error.HTTPError) as exc_info:
         _fetch(url)
     assert exc_info.value.code == 410
+
+
+def _run_ios_detection_script(html: str, user_agent: str, platform: str, max_touch_points: int) -> bool:
+    """Extracts the page's iOS-detection <script> and actually runs it under
+    Node against a mocked `navigator`/`document`, returning whether the
+    "other-devices" (download button) block ended up hidden - a real test of
+    the client-side logic, not just a string-presence check on the HTML."""
+    start = html.index("<script>") + len("<script>")
+    end = html.index("</script>")
+    script = html[start:end]
+
+    node_src = f"""
+    const navigator = {{ userAgent: {user_agent!r}, platform: {platform!r}, maxTouchPoints: {max_touch_points} }};
+    const style = {{ display: "" }};
+    const document = {{ getElementById: (id) => id === "other-devices" ? {{ style }} : null }};
+    {script}
+    console.log(style.display);
+    """
+    result = subprocess.run(["node", "-e", node_src], capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip() == "none"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_download_button_hidden_by_script_on_iphone_and_ipad(server, tmp_path):
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"data")
+    token = server.issue_token(str(photo), ttl_seconds=60)
+    html = _fetch(f"http://127.0.0.1:{server.port}/d/{token}").read().decode("utf-8")
+
+    iphone_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"
+    assert _run_ios_detection_script(html, iphone_ua, "iPhone", 5) is True
+
+    # modern iPadOS reports as desktop Mac Safari by default - UA string
+    # alone is indistinguishable from real macOS, hence the touch-points check
+    ipados_masquerading_as_mac_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_6) AppleWebKit/605.1.15"
+    assert _run_ios_detection_script(html, ipados_masquerading_as_mac_ua, "MacIntel", 5) is True
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_download_button_stays_visible_on_android_and_desktop(server, tmp_path):
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"data")
+    token = server.issue_token(str(photo), ttl_seconds=60)
+    html = _fetch(f"http://127.0.0.1:{server.port}/d/{token}").read().decode("utf-8")
+
+    android_ua = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/120.0 Mobile"
+    assert _run_ios_detection_script(html, android_ua, "Linux armv8l", 5) is False
+
+    real_macos_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"
+    assert _run_ios_detection_script(html, real_macos_ua, "MacIntel", 0) is False  # no touchscreen -> real Mac
+
+    windows_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0"
+    assert _run_ios_detection_script(html, windows_ua, "Win32", 0) is False
 
 
 def test_video_token_still_streams_as_a_plain_attachment(server, tmp_path):

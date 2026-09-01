@@ -97,8 +97,13 @@ class _Handler(BaseHTTPRequestHandler):
         # that reliably gets a photo into Photos on iOS is long-pressing an
         # on-page <img> and choosing "Add to Photos"/"Save Image", so serve
         # the photo embedded in one HTML response instead of streaming it as
-        # a raw attachment. A real download link (ignored by iOS Safari, but
-        # honored by Android/desktop browsers) is included too.
+        # a raw attachment. A real download link (honored by Android/desktop
+        # browsers, but not iOS Safari, which just ignores the `download`
+        # attribute) is included for everyone else, hidden by a tiny script
+        # on iOS - client-side because that's the only reliable way to catch
+        # modern iPadOS, which reports as desktop Mac Safari in its User-Agent
+        # string by default (indistinguishable from real macOS server-side)
+        # and needs a touch-support check instead.
         data_uri = f"data:{content_type};base64,{base64.b64encode(data).decode('ascii')}"
         safe_name = escape(filename)
         html = f"""<!doctype html>
@@ -121,8 +126,15 @@ class _Handler(BaseHTTPRequestHandler):
 <img src="{data_uri}" alt="{safe_name}">
 <p><strong>iPhone/iPad:</strong> tap and hold the photo above, then choose
 "Add to Photos" or "Save Image".</p>
+<div id="other-devices">
 <p><strong>Other devices:</strong> use the button below.</p>
 <a class="button" href="{data_uri}" download="{safe_name}">Download {safe_name}</a>
+</div>
+<script>
+  var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  if (isIOS) document.getElementById("other-devices").style.display = "none";
+</script>
 </body>
 </html>
 """
