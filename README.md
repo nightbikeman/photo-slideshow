@@ -175,6 +175,19 @@ expired. There's no login or password beyond the token itself, so treat
 this as a convenience for a trusted home network, not a hardened file
 server.
 
+For a photo, the link opens a page with the image displayed full-size and
+a "Download" button, rather than forcing a file download directly —
+**iPhone/iPad: tap and hold the photo, then choose "Add to Photos" or
+"Save Image"** (the Download button won't do anything on iOS Safari, which
+is expected — that flow is for other browsers). This exists specifically
+because iOS Safari's forced-download response (`Content-Disposition:
+attachment`) doesn't reliably save images to Photos — it's inconsistent
+and, when it does something, saves to the Files app instead, which isn't
+what most people mean by "download a photo." Non-image files (e.g. a
+video) and unusually large images (>20MB) skip the landing page and
+download directly as before, since the "save to Photos" concern is
+specific to browser-displayed images.
+
 ## Running it automatically
 
 ### Option A: systemd --user service (manual)

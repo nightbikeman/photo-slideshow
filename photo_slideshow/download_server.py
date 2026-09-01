@@ -6,15 +6,23 @@ no authentication beyond the token itself."""
 
 from __future__ import annotations
 
+import base64
 import mimetypes
 import secrets
 import socket
 import threading
 import time
 from dataclasses import dataclass
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
+
+# Above this, or for non-images (videos), fall back to a plain streamed
+# attachment instead of embedding as a base64 data: URI - keeps the HTML
+# response for a big file from ballooning and a <video> long-press-save
+# flow isn't the problem this is working around anyway.
+MAX_INLINE_BYTES = 20 * 1024 * 1024
 
 
 @dataclass
@@ -67,12 +75,63 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         content_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        filename = Path(path).name
+
+        if content_type.startswith("image/") and len(data) <= MAX_INLINE_BYTES:
+            self._send_landing_page(data, content_type, filename)
+        else:
+            self._send_attachment(data, content_type, filename)
+
+    def _send_attachment(self, data: bytes, content_type: str, filename: str):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Content-Disposition", f'attachment; filename="{Path(path).name}"')
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.end_headers()
         self.wfile.write(data)
+
+    def _send_landing_page(self, data: bytes, content_type: str, filename: str):
+        # iOS Safari's forced-download flow (Content-Disposition: attachment)
+        # saves images to the Files app, not Photos, and is inconsistent for
+        # images specifically - often just doing nothing useful. The flow
+        # that reliably gets a photo into Photos on iOS is long-pressing an
+        # on-page <img> and choosing "Add to Photos"/"Save Image", so serve
+        # the photo embedded in one HTML response instead of streaming it as
+        # a raw attachment. A real download link (ignored by iOS Safari, but
+        # honored by Android/desktop browsers) is included too.
+        data_uri = f"data:{content_type};base64,{base64.b64encode(data).decode('ascii')}"
+        safe_name = escape(filename)
+        html = f"""<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{safe_name}</title>
+<style>
+  body {{ margin: 0; padding: 20px; background: #000; color: #fff;
+          font-family: -apple-system, system-ui, sans-serif; text-align: center; }}
+  img {{ max-width: 100%; border-radius: 8px; }}
+  p {{ font-size: 15px; opacity: 0.85; line-height: 1.5; }}
+  a.button {{ display: inline-block; margin-top: 16px; padding: 14px 28px;
+              background: #222; color: #fff; text-decoration: none;
+              border-radius: 10px; font-weight: 600; }}
+</style>
+</head>
+<body>
+<img src="{data_uri}" alt="{safe_name}">
+<p><strong>iPhone/iPad:</strong> tap and hold the photo above, then choose
+"Add to Photos" or "Save Image".</p>
+<p><strong>Other devices:</strong> use the button below.</p>
+<a class="button" href="{data_uri}" download="{safe_name}">Download {safe_name}</a>
+</body>
+</html>
+"""
+        body = html.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 class DownloadServer:

@@ -122,6 +122,7 @@ def _entries_with_real_files(tmp_path, n=3) -> list[PhotoEntry]:
 
 
 def test_i_key_shows_working_download_qr_code(qapp, tmp_path):
+    import base64
     import urllib.request
 
     entries = _entries_with_real_files(tmp_path)
@@ -138,10 +139,17 @@ def test_i_key_shows_working_download_qr_code(qapp, tmp_path):
             assert win.qr_label.pixmap() is not None and not win.qr_label.pixmap().isNull()
 
             # issue a fresh token the same way _update_download_qr did, and
-            # fetch it for real to confirm the server actually serves the file
+            # fetch it for real to confirm the server actually serves the
+            # photo - embedded in the landing page's HTML, not as a raw
+            # attachment (see download_server.py for why: iOS Safari's
+            # forced-download flow doesn't reliably save images to Photos)
             token = win.download_server.issue_token(win.current_entry.path, 60)
             resp = urllib.request.urlopen(f"http://127.0.0.1:{win.download_server.port}/d/{token}", timeout=5)
-            assert resp.read() == Path(win.current_entry.path).read_bytes()
+            html = resp.read().decode("utf-8")
+            marker = "base64,"
+            start = html.index(marker) + len(marker)
+            end = html.index('"', start)
+            assert base64.b64decode(html[start:end]) == Path(win.current_entry.path).read_bytes()
         finally:
             win.close()
 
