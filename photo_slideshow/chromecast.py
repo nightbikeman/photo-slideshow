@@ -9,7 +9,7 @@ import io
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 from PySide6.QtCore import QObject, Signal
 
 from .download_server import local_ip
@@ -23,6 +23,7 @@ except ImportError:
     _HAVE_PYCHROMECAST = False
 
 MAX_DIMENSION = 1920  # the TV scales regardless; full-res transfer over WiFi just adds latency
+CAPTION_FONT_SIZE = 20  # 2x Pillow's ~10px default bitmap font
 
 
 def render_captioned_image(entry: PhotoEntry, caption: str, rotation: int = 0) -> bytes:
@@ -41,11 +42,13 @@ def render_captioned_image(entry: PhotoEntry, caption: str, rotation: int = 0) -
             img = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
 
         if caption:
-            bar_height = max(40, img.height // 18)
+            font = ImageFont.load_default(size=CAPTION_FONT_SIZE)
+            bar_height = max(40, img.height // 18, int(CAPTION_FONT_SIZE * 1.8))
             overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
             draw = ImageDraw.Draw(overlay)
             draw.rectangle([0, img.height - bar_height, img.width, img.height], fill=(0, 0, 0, 140))
-            draw.text((16, img.height - bar_height + bar_height // 4), caption, fill="white")
+            text_y = img.height - bar_height + (bar_height - CAPTION_FONT_SIZE) // 2
+            draw.text((16, text_y), caption, fill="white", font=font)
             img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
 
         buf = io.BytesIO()
