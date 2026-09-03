@@ -1,3 +1,5 @@
+import json
+import time
 from datetime import time as dt_time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -8,6 +10,7 @@ from PySide6.QtGui import QKeyEvent
 
 from photo_slideshow import app as app_mod
 from photo_slideshow.app import Playlist, SlideshowWindow
+from photo_slideshow.classify import Suggestion
 from photo_slideshow.indexer import PhotoEntry
 
 
@@ -92,6 +95,26 @@ def test_navigation_while_paused_does_not_resume_timer(window):
     assert window.timer.isActive() is False
 
 
+def test_escape_asks_for_confirmation_before_quitting(window):
+    with patch(
+        "photo_slideshow.app.QMessageBox.question",
+        return_value=app_mod.QMessageBox.StandardButton.No,
+    ) as mock_question:
+        _press(window, Qt.Key.Key_Escape)
+        assert mock_question.called
+        assert window.timer.isActive() is True  # declined - timer resumes, window stays open
+
+
+def test_q_key_quits_when_confirmed(window):
+    with patch(
+        "photo_slideshow.app.QMessageBox.question",
+        return_value=app_mod.QMessageBox.StandardButton.Yes,
+    ):
+        with patch.object(window, "close") as mock_close:
+            _press(window, Qt.Key.Key_Q)
+            mock_close.assert_called_once()
+
+
 def test_i_key_toggles_exif_panel_and_pauses_timer(window):
     assert window.exif_panel.isVisible() is False
 
@@ -108,6 +131,472 @@ def test_i_key_toggles_exif_panel_and_pauses_timer(window):
     _press(window, Qt.Key.Key_I)
     assert window.exif_panel.isVisible() is False
     assert window.timer.isActive() is True
+
+
+# -- scene/object/face detection --------------------------------------------
+
+def _fake_inference_responses(scenes=None, objects=None, faces=None):
+    scene_resp = MagicMock()
+    scene_resp.raise_for_status.return_value = None
+    scene_resp.json.return_value = {"scenes": scenes or []}
+    analyze_resp = MagicMock()
+    analyze_resp.raise_for_status.return_value = None
+    analyze_resp.json.return_value = {"objects": objects or [], "faces": faces or []}
+    return [scene_resp, analyze_resp]
+
+
+def test_no_inference_host_means_no_service(window):
+    """The `window` fixture doesn't pass inference_host."""
+    assert window.inference is None
+    _press(window, Qt.Key.Key_I)
+    assert "Scene" not in window.exif_content.text()
+
+
+def test_i_key_shows_detection_results_once_resolved(qapp, tmp_path):
+    entries = _entries_with_real_images(tmp_path)
+    responses = _fake_inference_responses(
+        scenes=[{"label": "beach", "confidence": 0.82}],
+        objects=[{"label": "dog", "confidence": 0.9, "box": [0, 0, 1, 1]}],
+        faces=[{"name": "Steve", "confidence": 0.95, "box": [0, 0, 1, 1]}],
+    )
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch("photo_slideshow.inference.requests.post", side_effect=responses):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            inference_host="192.168.1.109",
+        )
+        try:
+            _press(win, Qt.Key.Key_I)
+            assert "looking up" in win.exif_content.text()
+
+            for _ in range(100):
+                qapp.processEvents()
+                if "beach" in win.exif_content.text():
+                    break
+                time.sleep(0.02)
+
+            text = win.exif_content.text()
+            assert "Scene: beach 82%" in text
+            assert "Objects: dog 90%" in text
+            assert "Faces: Steve 95%" in text
+        finally:
+            win.close()
+
+
+def test_inference_error_shown_without_crashing(qapp, tmp_path):
+    import requests as requests_module
+
+    entries = _entries_with_real_images(tmp_path)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch("photo_slideshow.inference.requests.post", side_effect=requests_module.ConnectionError("refused")):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            inference_host="192.168.1.109",
+        )
+        try:
+            _press(win, Qt.Key.Key_I)
+
+            for _ in range(100):
+                qapp.processEvents()
+                if "unavailable" in win.exif_content.text():
+                    break
+                time.sleep(0.02)
+
+            assert "unavailable" in win.exif_content.text()
+        finally:
+            win.close()
+
+
+# -- keyword filter -----------------------------------------------------
+
+def _entries_under_pictures(tmp_path, n=3) -> list[PhotoEntry]:
+    """Entries laid out like the classification service's relative
+    `Pictures/...` paths, so `photo_root=tmp_path` lets filter results
+    resolve back to real PhotoEntry objects."""
+    pictures = tmp_path / "Pictures"
+    pictures.mkdir(exist_ok=True)
+    entries = []
+    for i in range(n):
+        p = pictures / f"{i}.jpg"
+        p.write_bytes(f"fake jpeg {i}".encode())
+        entries.append(PhotoEntry(path=str(p), mtime=0, size=0, taken_ts=1000.0 + i, lat=None, lon=None))
+    return entries
+
+
+def _fake_classify_response(payload):
+    resp = MagicMock()
+    resp.raise_for_status.return_value = None
+    resp.json.return_value = payload
+    return resp
+
+
+CATEGORIES_PAYLOAD = {
+    "scene": [{"label": "beach", "count": 2}],
+    "object": [],
+    "face": [{"label": None, "count": 5}],
+}
+
+
+def _wait_until(predicate, qapp, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_f_key_without_inference_host_flashes_not_configured(window):
+    """The `window` fixture doesn't pass inference_host."""
+    assert window.classify is None
+    _press(window, Qt.Key.Key_F)
+    assert window.filter_panel.isVisible() is False
+    assert "not configured" in window.filter_badge.text()
+
+
+def test_f_key_opens_picker_and_lists_categories(qapp, tmp_path):
+    entries = _entries_under_pictures(tmp_path)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch("photo_slideshow.classify.requests.get", return_value=_fake_classify_response(CATEGORIES_PAYLOAD)):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            inference_host="192.168.1.109",
+            photo_root=tmp_path,
+        )
+        try:
+            _press(win, Qt.Key.Key_F)
+            assert win.filter_panel.isVisible() is True
+            assert win.timer.isActive() is False
+
+            assert _wait_until(lambda: "beach" in win.filter_content.text(), qapp)
+            text = win.filter_content.text()
+            assert "All photos" in text
+            assert "beach" in text
+            assert "None" not in text  # the null-face "unrecognized" bucket must be excluded
+        finally:
+            win.close()
+
+
+def test_enter_applies_filter_and_narrows_playlist(qapp, tmp_path):
+    entries = _entries_under_pictures(tmp_path)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch(
+             "photo_slideshow.classify.requests.get",
+             side_effect=[
+                 _fake_classify_response(CATEGORIES_PAYLOAD),
+                 _fake_classify_response({"photos": [{"path": "Pictures/0.jpg", "filename": "0.jpg"}]}),
+             ],
+         ):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            inference_host="192.168.1.109",
+            photo_root=tmp_path,
+        )
+        try:
+            _press(win, Qt.Key.Key_F)
+            assert _wait_until(lambda: "beach" in win.filter_content.text(), qapp)
+
+            _press(win, Qt.Key.Key_Down)  # index 0 = "All photos", index 1 = "beach" (only real suggestion)
+            _press(win, Qt.Key.Key_Return)
+            assert win.filter_panel.isVisible() is False
+
+            assert _wait_until(lambda: win.active_filter is not None, qapp)
+            assert win.active_filter.label == "beach"
+            assert win.current_entry.path == entries[0].path
+            assert "Filtered: beach" in win.filter_badge.text()
+            assert win.timer.isActive() is True  # picker closed, auto-advance resumes
+
+            _press(win, Qt.Key.Key_Right)  # only one matching photo - stays on it
+            assert win.current_entry.path == entries[0].path
+        finally:
+            win.close()
+
+
+def test_enter_on_all_photos_clears_active_filter(qapp, tmp_path):
+    entries = _entries_under_pictures(tmp_path)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch(
+             "photo_slideshow.classify.requests.get",
+             side_effect=[
+                 _fake_classify_response(CATEGORIES_PAYLOAD),
+                 _fake_classify_response({"photos": [{"path": "Pictures/0.jpg", "filename": "0.jpg"}]}),
+             ],
+         ):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            inference_host="192.168.1.109",
+            photo_root=tmp_path,
+        )
+        try:
+            _press(win, Qt.Key.Key_F)
+            assert _wait_until(lambda: "beach" in win.filter_content.text(), qapp)
+            _press(win, Qt.Key.Key_Down)
+            _press(win, Qt.Key.Key_Return)
+            assert _wait_until(lambda: win.active_filter is not None, qapp)
+
+            _press(win, Qt.Key.Key_F)  # reopens with the cursor on the active "beach" entry
+            _press(win, Qt.Key.Key_Up)  # move to "All photos" (index 0)
+            _press(win, Qt.Key.Key_Return)
+            assert win.active_filter is None
+            assert win.filter_badge.isVisible() is False
+        finally:
+            win.close()
+
+
+def test_second_f_press_cancels_without_change(qapp, tmp_path):
+    entries = _entries_under_pictures(tmp_path)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch("photo_slideshow.classify.requests.get", return_value=_fake_classify_response(CATEGORIES_PAYLOAD)):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            inference_host="192.168.1.109",
+            photo_root=tmp_path,
+        )
+        try:
+            _press(win, Qt.Key.Key_F)
+            assert _wait_until(lambda: "beach" in win.filter_content.text(), qapp)
+            _press(win, Qt.Key.Key_Down)
+
+            _press(win, Qt.Key.Key_F)
+            assert win.filter_panel.isVisible() is False
+            assert win.active_filter is None
+        finally:
+            win.close()
+
+
+def _sequenced_classify_side_effect(*steps):
+    """Each step is either a response payload (dict) or a (payload, delay)
+    tuple; returns a `requests.get`-compatible side_effect function that
+    serves them in order, sleeping first for any step with a delay."""
+    calls = iter(steps)
+
+    def _side_effect(*args, **kwargs):
+        step = next(calls)
+        if isinstance(step, tuple):
+            payload, delay = step
+            time.sleep(delay)
+        else:
+            payload = step
+        return _fake_classify_response(payload)
+
+    return _side_effect
+
+
+def test_loading_status_persists_past_three_seconds_for_slow_filter_fetch(qapp, tmp_path):
+    """A popular category can take well over 3s to paginate (observed: ~28s
+    for 55k matches against the real service) - the "Loading…" badge must
+    stay up until the fetch actually resolves, not vanish on a fixed timer
+    while the fetch is still running in the background."""
+    entries = _entries_under_pictures(tmp_path)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch(
+             "photo_slideshow.classify.requests.get",
+             side_effect=_sequenced_classify_side_effect(
+                 CATEGORIES_PAYLOAD,
+                 ({"photos": [{"path": "Pictures/0.jpg", "filename": "0.jpg"}]}, 3.5),
+             ),
+         ):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            inference_host="192.168.1.109",
+            photo_root=tmp_path,
+        )
+        try:
+            _press(win, Qt.Key.Key_F)
+            assert _wait_until(lambda: "beach" in win.filter_content.text(), qapp)
+            _press(win, Qt.Key.Key_Down)
+            _press(win, Qt.Key.Key_Return)
+
+            assert "Loading" in win.filter_badge.text()
+            time.sleep(3.2)  # past the old 3s auto-hide timer, before the 3.5s-delayed fetch resolves
+            qapp.processEvents()
+            assert win.filter_badge.isVisible() is True
+            assert "Loading" in win.filter_badge.text(), "badge must not vanish while the fetch is still in flight"
+
+            assert _wait_until(lambda: win.active_filter is not None, qapp, timeout=5.0)
+            assert "Filtered: beach" in win.filter_badge.text()
+        finally:
+            win.close()
+
+
+def test_clearing_while_filter_still_loading_resets_badge(qapp, tmp_path):
+    entries = _entries_under_pictures(tmp_path)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch(
+             "photo_slideshow.classify.requests.get",
+             side_effect=_sequenced_classify_side_effect(
+                 CATEGORIES_PAYLOAD,
+                 ({"photos": [{"path": "Pictures/0.jpg", "filename": "0.jpg"}]}, 2.0),
+             ),
+         ):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            inference_host="192.168.1.109",
+            photo_root=tmp_path,
+        )
+        try:
+            _press(win, Qt.Key.Key_F)
+            assert _wait_until(lambda: "beach" in win.filter_content.text(), qapp)
+            _press(win, Qt.Key.Key_Down)
+            _press(win, Qt.Key.Key_Return)
+            assert "Loading" in win.filter_badge.text()
+
+            win.apply_filter(None)  # e.g. user reopens the picker and clears while it's still loading
+            assert win.filter_badge.isVisible() is False
+
+            time.sleep(2.5)
+            qapp.processEvents()
+            assert win.filter_badge.isVisible() is False, "the now-stale fetch must not resurrect the badge"
+            assert win.active_filter is None
+        finally:
+            win.close()
+
+
+def test_zero_matches_flashes_message_and_leaves_state(qapp, tmp_path):
+    entries = _entries_under_pictures(tmp_path)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch(
+             "photo_slideshow.classify.requests.get",
+             side_effect=[
+                 _fake_classify_response(CATEGORIES_PAYLOAD),
+                 _fake_classify_response({"photos": []}),
+             ],
+         ):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            inference_host="192.168.1.109",
+            photo_root=tmp_path,
+        )
+        try:
+            _press(win, Qt.Key.Key_F)
+            assert _wait_until(lambda: "beach" in win.filter_content.text(), qapp)
+            _press(win, Qt.Key.Key_Down)
+            _press(win, Qt.Key.Key_Return)
+
+            assert _wait_until(lambda: "No photos found" in win.filter_badge.text(), qapp)
+            assert win.active_filter is None
+        finally:
+            win.close()
+
+
+# -- location filter -----------------------------------------------------
+
+def _entries_with_locations(tmp_path, coords) -> list[PhotoEntry]:
+    pictures = tmp_path / "Pictures"
+    pictures.mkdir(exist_ok=True)
+    entries = []
+    for i, (lat, lon) in enumerate(coords):
+        p = pictures / f"{i}.jpg"
+        p.write_bytes(f"fake jpeg {i}".encode())
+        entries.append(PhotoEntry(path=str(p), mtime=0, size=0, taken_ts=1000.0 + i, lat=lat, lon=lon))
+    return entries
+
+
+def test_location_suggested_from_cache_and_filters_playlist_without_inference_host(qapp, tmp_path):
+    """Locations work with no --inference-host at all - the `window`-style
+    setup here deliberately omits inference_host to prove the filter isn't
+    gated on the classify service."""
+    from photo_slideshow.geocode import cache_key
+
+    paris = (48.8584, 2.2945)
+    elsewhere = (10.0, 10.0)
+    entries = _entries_with_locations(tmp_path, [paris, paris, elsewhere])
+    geocode_cache_path = tmp_path / "geocode-cache.json"
+    geocode_cache_path.write_text(json.dumps({cache_key(*paris): "Paris, France"}))
+
+    win = SlideshowWindow(
+        entries=entries, interval_ms=100_000, fade_ms=0,
+        geocode_cache_path=geocode_cache_path,
+        user_agent="test-agent/1.0",
+        remote_control_enabled=False,
+    )
+    try:
+        assert win.classify is None
+        assert win.has_locations is True
+
+        _press(win, Qt.Key.Key_F)
+        assert win.filter_panel.isVisible() is True
+        text = win.filter_content.text()
+        assert "Paris, France" in text
+        assert "(2)" in text  # matches only the 2 entries at the cached coordinates, not the 3rd elsewhere
+
+        _press(win, Qt.Key.Key_Down)
+        _press(win, Qt.Key.Key_Return)
+
+        assert win.active_filter is not None
+        assert win.active_filter.kind == "location"
+        assert win.active_filter.label == "Paris, France"
+        assert win._active_filter_count == 2
+        assert win.current_entry.path in (entries[0].path, entries[1].path)
+    finally:
+        win.close()
+
+
+def test_no_gps_data_and_no_inference_host_flashes_not_configured(window):
+    """The `window` fixture has neither GPS-tagged entries nor inference_host."""
+    assert window.classify is None
+    assert window.has_locations is False
+    _press(window, Qt.Key.Key_F)
+    assert window.filter_panel.isVisible() is False
+    assert "not configured" in window.filter_badge.text()
+
+
+def test_find_suggestion_matches_display_not_bare_label():
+    """Regression test: the remote control's word datalist is populated
+    from .display (e.g. "Steve (face)"), so matching must be against
+    .display too - matching against .label alone would silently miss every
+    face suggestion selected from the mobile page."""
+    win = SlideshowWindow.__new__(SlideshowWindow)  # bypass __init__: only exercising a pure lookup method
+    win._filter_suggestions = [Suggestion(label="Steve", kind="face", count=5)]
+    assert win._find_suggestion("Steve (face)") is win._filter_suggestions[0]
+    assert win._find_suggestion("Steve") is None
+
+
+def test_location_suggestions_grow_as_photos_are_captioned(qapp, tmp_path):
+    """No pre-existing geocode cache - the location filter list starts
+    empty and gains an entry once the normal caption flow resolves it,
+    with no filter picker ever having been opened."""
+    entries = _entries_with_locations(tmp_path, [(48.8584, 2.2945)])
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response("Paris", "France")):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+        )
+        try:
+            assert win._filter_suggestions == []  # nothing cached yet at construction time
+            assert _wait_until(lambda: any(s.label == "Paris, France" for s in win._filter_suggestions), qapp)
+        finally:
+            win.close()
 
 
 # -- QR download overlay --------------------------------------------------
@@ -343,7 +832,10 @@ def test_remote_control_state_tracks_pause_and_cast(qapp, tmp_path):
             remote_control_enabled=True, remote_control_port=0,
         )
         try:
-            assert win.remote_control.get_state() == {"paused": False, "casting": False, "cast_available": True}
+            assert win.remote_control.get_state() == {
+                "paused": False, "casting": False, "cast_available": True,
+                "active_filter": None, "active_filter_count": None,
+            }
 
             _press(win, Qt.Key.Key_Space)
             assert win.remote_control.get_state()["paused"] is True

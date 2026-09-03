@@ -39,6 +39,21 @@ def test_lookup_miss_enqueues_and_resolves(tmp_path, qapp):
             geocoder.stop()
 
 
+def test_cached_place_is_read_only_and_never_enqueues(tmp_path, qapp):
+    cache_path = tmp_path / "geocode-cache.json"
+    cache_path.write_text(json.dumps({cache_key(35.6812, 139.7671): "Tokyo, Japan"}))
+
+    with patch("photo_slideshow.geocode.requests.get") as mock_get:
+        geocoder = Geocoder(cache_path, "test-agent/1.0")
+        try:
+            assert geocoder.cached_place(35.6812, 139.7671) == "Tokyo, Japan"
+            assert geocoder.cached_place(48.8584, 2.2945) is None  # miss: no enqueue, unlike lookup()
+            qapp.processEvents()
+            mock_get.assert_not_called()
+        finally:
+            geocoder.stop()
+
+
 def test_lookup_hit_returns_synchronously_without_network(tmp_path, qapp):
     cache_path = tmp_path / "geocode-cache.json"
     cache_path.write_text(json.dumps({cache_key(35.6812, 139.7671): "Tokyo, Japan"}))

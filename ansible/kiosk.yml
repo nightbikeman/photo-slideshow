@@ -51,6 +51,10 @@
     slideshow_chromecast_port: 8421
     slideshow_remote_control_enabled: true
     slideshow_remote_control_port: 8422
+    slideshow_inference_host: ""
+    slideshow_inference_image_port: 8092
+    slideshow_inference_scene_port: 8093
+    slideshow_inference_classify_port: 8095
 
   tasks:
     - name: Create the pictures user

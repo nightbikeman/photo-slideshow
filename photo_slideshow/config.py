@@ -58,6 +58,10 @@ class Settings:
     chromecast_port: int = 8421
     remote_control_enabled: bool = True
     remote_control_port: int = 8422
+    inference_host: str | None = None
+    inference_image_port: int = 8092
+    inference_scene_port: int = 8093
+    inference_classify_port: int = 8095
 
 
 def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
@@ -94,4 +98,8 @@ def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
         chromecast_port=int(pick("chromecast_port", 8421)),
         remote_control_enabled=bool(pick("remote_control_enabled", True)),
         remote_control_port=int(pick("remote_control_port", 8422)),
+        inference_host=pick("inference_host", None),
+        inference_image_port=int(pick("inference_image_port", 8092)),
+        inference_scene_port=int(pick("inference_scene_port", 8093)),
+        inference_classify_port=int(pick("inference_classify_port", 8095)),
     )

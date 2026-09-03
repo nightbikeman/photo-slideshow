@@ -64,3 +64,18 @@ exclude:
 # no-auth stance as the download link and casting.
 # remote_control_enabled: true
 # remote_control_port: 8422
+
+# Host/IP of a LAN box running the image-service (scene classification +
+# object/face detection) described in the README. When set, the 'i' overlay
+# adds a scene guess, detected objects, and detected/recognized faces for
+# the current photo. Unset (the default) disables this outright - no
+# requests are made anywhere.
+# inference_host: 192.168.1.109
+# inference_image_port: 8092
+# inference_scene_port: 8093
+
+# Port of a companion category/keyword-filter index service on
+# inference_host (pre-classifies the whole library by scene, object, and
+# recognized face). Powers the 'f' key's word-filter picker and the mobile
+# remote's filter control; has no effect unless inference_host is set.
+# inference_classify_port: 8095

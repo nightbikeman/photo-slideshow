@@ -13,8 +13,12 @@
   'chromecast_port': slideshow_chromecast_port,
   'remote_control_enabled': slideshow_remote_control_enabled,
   'remote_control_port': slideshow_remote_control_port,
+  'inference_image_port': slideshow_inference_image_port,
+  'inference_scene_port': slideshow_inference_scene_port,
+  'inference_classify_port': slideshow_inference_classify_port,
 } %}
 {% if slideshow_active_hours %}{% set _ = config.update({'active_hours': slideshow_active_hours}) %}{% endif %}
 {% if slideshow_contact %}{% set _ = config.update({'contact': slideshow_contact}) %}{% endif %}
 {% if slideshow_chromecast_name %}{% set _ = config.update({'chromecast_name': slideshow_chromecast_name}) %}{% endif %}
+{% if slideshow_inference_host %}{% set _ = config.update({'inference_host': slideshow_inference_host}) %}{% endif %}
 {{ config | to_nice_yaml(indent=2) }}

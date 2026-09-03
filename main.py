@@ -106,6 +106,30 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Port for the mobile web remote control page (default: 8422).",
     )
+    p.add_argument(
+        "--inference-host",
+        default=None,
+        help="Host/IP of a LAN box running the image-service (scene classification + object/face detection) "
+        "described in the README - adds that info to the EXIF ('i') overlay. Unset disables it entirely.",
+    )
+    p.add_argument(
+        "--inference-image-port",
+        type=int,
+        default=None,
+        help="Port of image-service's /analyze endpoint (object + face detection) on --inference-host (default: 8092).",
+    )
+    p.add_argument(
+        "--inference-scene-port",
+        type=int,
+        default=None,
+        help="Port of scene-service's /classify endpoint (Places365 scene classification) on --inference-host (default: 8093).",
+    )
+    p.add_argument(
+        "--inference-classify-port",
+        type=int,
+        default=None,
+        help="Port of the category/keyword-filter service's endpoints on --inference-host, used by the 'f' filter picker (default: 8095).",
+    )
     return p.parse_args()
 
 
@@ -168,6 +192,7 @@ def main():
     app = QApplication(sys.argv)
     window = SlideshowWindow(
         entries=entries,
+        photo_root=root,
         interval_ms=int(settings.interval * 1000),
         fade_ms=settings.fade_ms,
         geocode_cache_path=geocode_cache_path,
@@ -180,6 +205,10 @@ def main():
         chromecast_port=settings.chromecast_port,
         remote_control_enabled=settings.remote_control_enabled,
         remote_control_port=settings.remote_control_port,
+        inference_host=settings.inference_host,
+        inference_image_port=settings.inference_image_port,
+        inference_scene_port=settings.inference_scene_port,
+        inference_classify_port=settings.inference_classify_port,
     )
     window.show()
     sys.exit(app.exec())

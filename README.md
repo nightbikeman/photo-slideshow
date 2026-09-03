@@ -96,10 +96,15 @@ routine settings change.
 | `--chromecast-port` | `8421` | Port used to serve the currently-cast photo to the Chromecast |
 | `--no-remote-control` | remote control enabled | Disable the mobile web remote control page |
 | `--remote-control-port` | `8422` | Port for the mobile web remote control page |
+| `--inference-host` | none (disabled) | Host/IP of a LAN box running the scene/object/face detection services (see below); adds that info to the `i` overlay |
+| `--inference-image-port` | `8092` | Port of image-service's `/analyze` endpoint (object + face detection) on `--inference-host` |
+| `--inference-scene-port` | `8093` | Port of scene-service's `/classify` endpoint (scene classification) on `--inference-host` |
+| `--inference-classify-port` | `8095` | Port of the category/keyword-filter service's endpoints (see below) on `--inference-host`, used by the `f` filter picker |
 
 ### Controls
 
-- `Esc` / `q` — quit
+- `Esc` / `q` — quit (asks "Quit the slideshow?" first, so a stray keypress
+  on a kiosk with a keyboard nearby can't take it down unnoticed)
 - `→` — next photo
 - `←` — previous photo
 - `Space` / `p` — pause/resume (shows a "⏸ Paused" badge while paused)
@@ -109,7 +114,15 @@ routine settings change.
   it's open and the overlay updates as you navigate with `←`/`→`. It also
   shows a QR code for downloading the original file from another device on
   the same local network (e.g. scan it with a phone) — see below for what
-  "local" means here.
+  "local" means here. With `--inference-host` set, it also shows a scene
+  guess, detected objects, and detected/recognized faces — see below.
+- `f` — open a scrollable picker of suggested scene/object/face keywords
+  (needs `--inference-host`; see below) and/or locations (needs GPS data,
+  works regardless of `--inference-host`; see below) — `↑`/`↓`/`PgUp`/`PgDn`
+  to move, `Enter` to filter the slideshow down to just matching photos (or
+  clear back to the full library, via the pinned "All photos" entry), `f`
+  again to cancel without changing anything. A badge near the top-left
+  shows the active filter and its match count until cleared.
 - `c` — cast the current photo to a Chromecast (needs `--chromecast-name`
   and the `pychromecast` package; see below)
 - `r` — rotate the current photo 90° clockwise (display only, doesn't
@@ -189,6 +202,66 @@ people mean by "download a photo." Non-image files (e.g. a video) and
 unusually large images (>20MB) skip the landing page and download
 directly as before, since the "save to Photos" concern is specific to
 browser-displayed images.
+
+### About scene/object/face detection
+
+With `--inference-host` (or `inference_host` in the config file) pointed at
+a LAN box running this project's companion image-service and scene-service
+(FastAPI services exposing `/analyze` and `/classify` respectively — see
+that project's own README/`openapi.yaml`, typically browsable at
+`http://<inference-host>:8094/`), the `i` overlay adds three lines for the
+current photo:
+
+- `Scene:` — top 3 Places365 scene guesses with confidence (e.g. "beach
+  82%, coast 11%, ocean 4%")
+- `Objects:` — every object YOLOv8n detected, with confidence
+- `Faces:` — every face insightface detected; recognized ones show the
+  enrolled name (enrolled via the image-service's own tester page, not
+  from here), unrecognized ones show as "unknown", each with confidence
+
+Analysis runs in the background the first time a photo's overlay is shown
+and is cached for the rest of the run, so re-visiting a photo (or
+navigating back to it) doesn't re-request it. The photo is downscaled and
+re-encoded as JPEG before upload, so this works for HEIC/PNG/etc originals
+too. If the service is unreachable or errors, the line just reads
+"unavailable" instead of anything failing — this is a nice-to-have, not
+load-bearing. Unset (the default), nothing here ever makes a network
+request.
+
+### About the keyword filter
+
+With `--inference-host` set, the `f` key (see Controls above) also talks to
+a separate companion service on `--inference-classify-port` (default
+`8095`) that has pre-classified the *entire* photo library up front, rather
+than one photo at a time like the `i` overlay's detectors. It exposes two
+endpoints: `/categories` (every scene/object/face label it knows, with how
+many photos match each) and `/photos?category=<label>` (which photos match
+one label). The `f` picker merges all three label types into one list
+sorted by match count, with face labels marked (e.g. "Steve (face)"); the
+service's own bucket of *unrecognized* faces is excluded from suggestions
+since it isn't a meaningful word to filter by. Selecting one fetches every
+matching photo (paginated in the background for popular categories) and
+swaps the slideshow to just those; the match set is cached for the rest of
+the run, so re-selecting a word later is instant. The mobile remote control
+page has the same filter (a text field with suggestions, plus Apply/Clear
+buttons) so it can be driven from a phone too. As with scene/object/face
+detection, an unreachable or erroring service just shows an inline message
+rather than failing anything, and unset (the default) makes no requests.
+
+The picker also suggests **locations**, merged into the same ranked list -
+this part needs no `--inference-host` at all, since it's built entirely
+from the reverse-geocoded place names already used for each photo's caption
+(see the `i` overlay and captions above). Unlike scene/object/face, there's
+no bulk "fetch everything up front" step: a location only becomes a
+suggestion once its place name has actually been resolved, which normally
+happens lazily as photos are shown (respecting Nominatim's ~1 request/sec
+usage policy) and is cached to disk permanently, so the list of suggested
+places grows on its own the longer the slideshow runs and never needs
+re-resolving. On a fresh library with lots of GPS data, this means the
+location suggestions start sparse and fill in gradually rather than all at
+once - deliberately, since eagerly resolving every distinct spot up front
+would both take a long time (thousands of rate-limited requests) and starve
+caption lookups for whatever photo happens to be on screen.
 
 ## Running it automatically
 

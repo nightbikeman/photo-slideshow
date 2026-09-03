@@ -3,6 +3,7 @@ exhausted) order with a caption showing date + place name."""
 
 from __future__ import annotations
 
+import html
 import random
 from datetime import datetime, time as dt_time
 from pathlib import Path
@@ -10,17 +11,20 @@ from pathlib import Path
 import qrcode
 from PIL import Image, ImageOps
 from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, QRunnable, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QImage, QPixmap, QTransform
-from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtGui import QFontMetrics, QImage, QPixmap, QTransform
+from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMessageBox, QScrollArea, QVBoxLayout, QWidget
 
 from .chromecast import CastSession, render_captioned_image
 from .chromecast import _HAVE_PYCHROMECAST as HAVE_PYCHROMECAST
+from .classify import ClassifyService, Suggestion
 from .download_server import DownloadServer
 from .geocode import Geocoder, cache_key
 from .indexer import PhotoEntry, read_exif_dump
+from .inference import InferenceResult, InferenceService
 from .remote_control import RemoteControlServer
 
 PRELOAD_CACHE_SIZE = 4
+FILTER_PAGE_STEP = 10
 
 HELP_TEXT = """Keyboard shortcuts
 
@@ -28,10 +32,11 @@ HELP_TEXT = """Keyboard shortcuts
 ←          previous photo
 Space / p  pause / resume
 r          rotate current photo 90° clockwise
-i          toggle photo info (EXIF + QR download code)
+i          toggle photo info (EXIF + scene/face detection + QR download code)
+f          filter photos by scene/object/face keyword and/or location
 c          cast current photo to Chromecast
 h          toggle this help
-Esc / q    quit
+Esc / q    quit (asks to confirm)
 
 While casting, a QR code near the top-left links to a mobile
 web remote with buttons for all of the above except help."""
@@ -48,6 +53,24 @@ def _format_date(entry: PhotoEntry) -> str:
         return ""
     date_str = f"{entry.taken_dt.strftime('%B')} {entry.taken_dt.day}, {entry.taken_dt.year}"
     return f"{date_str}*" if entry.date_is_guess else date_str
+
+
+def _build_relative_index(entries: list[PhotoEntry], photo_root: Path | None) -> dict[str, PhotoEntry]:
+    """Maps each entry's path, relative to `photo_root`, back to the entry
+    itself - used to translate the classification service's relative
+    photo paths into local PhotoEntry objects when applying a filter.
+    Precomputed once (not per filter) since popular categories can match
+    tens of thousands of entries. Empty when `photo_root` is unset (e.g.
+    in tests that don't exercise the 'f' filter)."""
+    if photo_root is None:
+        return {}
+    index: dict[str, PhotoEntry] = {}
+    for entry in entries:
+        try:
+            index[str(Path(entry.path).relative_to(photo_root))] = entry
+        except ValueError:
+            pass  # shouldn't happen - the indexer always walks under photo_root - defensive only
+    return index
 
 
 def pil_to_qpixmap(img: Image.Image) -> QPixmap:
@@ -129,6 +152,7 @@ class SlideshowWindow(QWidget):
         fade_ms: int,
         geocode_cache_path: Path,
         user_agent: str,
+        photo_root: Path | None = None,
         active_hours: tuple[dt_time, dt_time] | None = None,
         download_enabled: bool = True,
         download_port: int = 8420,
@@ -137,6 +161,10 @@ class SlideshowWindow(QWidget):
         chromecast_port: int = 8421,
         remote_control_enabled: bool = True,
         remote_control_port: int = 8422,
+        inference_host: str | None = None,
+        inference_image_port: int = 8092,
+        inference_scene_port: int = 8093,
+        inference_classify_port: int = 8095,
     ):
         super().__init__()
         self.setWindowTitle("Photo Slideshow")
@@ -168,10 +196,14 @@ class SlideshowWindow(QWidget):
                 self.remote_control = RemoteControlServer(remote_control_port)
                 self.remote_control.set_state(cast_available=self.cast_session is not None)
                 self.remote_control.command.connect(self._on_remote_command)
+                self.remote_control.filter_selected.connect(self._on_remote_filter_selected)
                 self.remote_control.start()
             except OSError:
                 self.remote_control = None  # e.g. port already in use
 
+        self.all_entries = entries
+        self.photo_root = photo_root
+        self._entries_by_relative_path = _build_relative_index(entries, photo_root)
         self.playlist = Playlist(entries)
         self.history: list[PhotoEntry] = []
         self.hist_pos = -1
@@ -179,6 +211,30 @@ class SlideshowWindow(QWidget):
 
         self.geocoder = Geocoder(geocode_cache_path, user_agent)
         self.geocoder.resolved.connect(self._on_geocode_resolved)
+        self.geocoder.resolved.connect(self._on_location_resolved)
+        self.has_locations = any(e.lat is not None and e.lon is not None for e in entries)
+
+        self.inference: InferenceService | None = None
+        if inference_host:
+            self.inference = InferenceService(inference_host, inference_image_port, inference_scene_port)
+            self.inference.resolved.connect(self._on_inference_resolved)
+
+        self.active_filter: Suggestion | None = None
+        self._active_filter_count = 0
+        self._pending_filter_label: str | None = None
+        self._pending_filter_suggestion: Suggestion | None = None
+        self._categories_error: str | None = None
+        self._filter_suggestions: list[Suggestion] = []  # merged classify categories + resolved locations
+        self.classify: ClassifyService | None = None
+        if inference_host:
+            self.classify = ClassifyService(inference_host, inference_classify_port)
+            self.classify.categories_loaded.connect(self._on_categories_loaded)
+            self.classify.categories_failed.connect(self._on_categories_failed)
+            self.classify.filter_resolved.connect(self._on_filter_resolved)
+            self.classify.filter_failed.connect(self._on_filter_failed)
+            self.classify.ensure_categories_loading()
+
+        self._rebuild_filter_suggestions()  # seeds remote control's word list with whatever's already cached
 
         self.thread_pool = QThreadPool.globalInstance()
         self._preload_signal = _PreloadSignal()
@@ -277,6 +333,31 @@ class SlideshowWindow(QWidget):
         self.exif_panel.setStyleSheet("QScrollArea { background-color: rgba(0, 0, 0, 200); border: none; }")
         self.exif_panel.viewport().setStyleSheet("background: transparent;")
         self.exif_panel.hide()
+
+        self.filter_picker_visible = False
+        self._filter_cursor = 0
+        self.filter_content = QLabel()
+        self.filter_content.setTextFormat(Qt.TextFormat.RichText)
+        self.filter_content.setStyleSheet(
+            "color: white; background-color: transparent; padding: 16px; "
+            "font-family: monospace; font-size: 13px;"
+        )
+        self.filter_content.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.filter_content.setWordWrap(True)
+
+        self.filter_panel = QScrollArea(self)
+        self.filter_panel.setWidget(self.filter_content)
+        self.filter_panel.setWidgetResizable(True)
+        self.filter_panel.setStyleSheet("QScrollArea { background-color: rgba(0, 0, 0, 200); border: none; }")
+        self.filter_panel.viewport().setStyleSheet("background: transparent;")
+        self.filter_panel.hide()
+
+        self.filter_badge = QLabel(self)
+        self.filter_badge.setStyleSheet(
+            "color: white; background-color: rgba(0, 0, 0, 160); "
+            "padding: 10px 18px; font-size: 14px; font-weight: bold; border-radius: 6px;"
+        )
+        self.filter_badge.hide()
 
         self.fade_anim = QPropertyAnimation(self.opacity_effect, b"opacity")
         self.fade_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
@@ -415,11 +496,235 @@ class SlideshowWindow(QWidget):
             self._position_help()
         self._update_timer_state()
 
+    # -- keyword filter -----------------------------------------------------
+
+    def toggle_filter_picker(self):
+        if self.filter_picker_visible:
+            self._close_filter_picker()
+            return
+        if self.classify is None and not self.has_locations:
+            self._flash_filter_badge("Category filter not configured (no --inference-host, no GPS data)")
+            return
+        self.filter_picker_visible = True
+        if self.classify is not None:
+            self.classify.ensure_categories_loading()  # cheap no-op if already loaded/pending; retries after a prior failure
+        self._rebuild_filter_suggestions()
+        self._filter_cursor = self._initial_filter_cursor()
+        self._render_filter_picker()
+        self.filter_panel.show()
+        self._position_filter_panel()
+        self._update_timer_state()
+
+    def _close_filter_picker(self):
+        self.filter_picker_visible = False
+        self.filter_panel.hide()
+        self._update_timer_state()
+
+    def _rebuild_filter_suggestions(self):
+        """Merges the classify service's scene/object/face categories with
+        already-resolved location names into one list, sorted by match
+        count. Locations are never fetched eagerly - they only reflect
+        whatever the Geocoder has already resolved (from captions shown
+        during normal browsing, persisted permanently across restarts), so
+        this list grows organically over a long-running session instead of
+        up front blocking on thousands of rate-limited Nominatim lookups."""
+        location_counts: dict[str, int] = {}
+        for entry in self.all_entries:
+            if entry.lat is None or entry.lon is None:
+                continue
+            place = self.geocoder.cached_place(entry.lat, entry.lon)
+            if place and place != "Unknown location":
+                location_counts[place] = location_counts.get(place, 0) + 1
+
+        merged = list(self.classify.cached_categories() or []) if self.classify is not None else []
+        merged += [Suggestion(label=name, kind="location", count=count) for name, count in location_counts.items()]
+        merged.sort(key=lambda s: s.count, reverse=True)
+        self._filter_suggestions = merged
+        self._push_filter_words_to_remote()
+
+    def _push_filter_words_to_remote(self):
+        if self.remote_control is not None:
+            self.remote_control.set_words([
+                {"label": s.label, "kind": s.kind, "count": s.count, "display": s.display}
+                for s in self._filter_suggestions
+            ])
+
+    def _current_filter_options(self) -> list[Suggestion | None]:
+        return [None, *self._filter_suggestions]  # None = pinned "All photos" / clear-filter entry, always index 0
+
+    def _initial_filter_cursor(self) -> int:
+        options = self._current_filter_options()
+        for i, opt in enumerate(options):
+            if opt is not None and self.active_filter is not None and opt.label == self.active_filter.label:
+                return i
+        return 0
+
+    def _move_filter_cursor(self, delta: int):
+        options = self._current_filter_options()
+        self._filter_cursor = max(0, min(self._filter_cursor + delta, len(options) - 1))
+        self._render_filter_picker()
+
+    def _render_filter_picker(self):
+        options = self._current_filter_options()
+        self._filter_cursor = max(0, min(self._filter_cursor, len(options) - 1))
+        rows = []
+        for i, opt in enumerate(options):
+            text = "All photos (clear filter)" if opt is None else f"{html.escape(opt.display)}  ({opt.count})"
+            style = ' style="background:#3a6ea5;"' if i == self._filter_cursor else ""
+            rows.append(f"<div{style}>{text}</div>")
+        if len(options) == 1:  # nothing but the pinned "All photos" entry - explain why
+            if self._categories_error:
+                rows.append(f'<div style="opacity:0.6;">Couldn\'t load categories: {html.escape(self._categories_error)}</div>')
+            else:
+                rows.append('<div style="opacity:0.6;">Still building the suggestion list — check back shortly.</div>')
+        self.filter_content.setText("".join(rows))
+        self._scroll_filter_selection_into_view()
+
+    def _scroll_filter_selection_into_view(self):
+        line_height = QFontMetrics(self.filter_content.font()).lineSpacing()
+        y = 16 + self._filter_cursor * line_height  # 16 = filter_content's own top padding
+        self.filter_panel.ensureVisible(0, y, 0, line_height)
+
+    def _apply_filter_picker_selection(self):
+        options = self._current_filter_options()
+        selected = options[self._filter_cursor]
+        self._close_filter_picker()
+        self.apply_filter(selected)
+
+    def apply_filter(self, suggestion: Suggestion | None):
+        if suggestion is None:
+            self._clear_filter()
+            return
+        if suggestion.kind == "location":
+            # Fully local: locations are only ever suggested once already
+            # resolved (see _rebuild_filter_suggestions), so there's no
+            # network round-trip needed to apply one - no classify service
+            # involved at all, and it works even without --inference-host.
+            matches = [
+                e for e in self.all_entries
+                if e.lat is not None and e.lon is not None and self.geocoder.cached_place(e.lat, e.lon) == suggestion.label
+            ]
+            self._finish_apply_filter(suggestion, matches)
+            return
+        if self.classify is None:
+            self._flash_filter_badge("Category filter not configured (no --inference-host)")
+            return
+        self._pending_filter_label = suggestion.label
+        self._pending_filter_suggestion = suggestion
+        cached = self.classify.lookup_filter(suggestion.label)
+        if cached is not None:
+            self._apply_filter_paths(suggestion, cached)
+        else:
+            # Persistent, not a timed flash: popular categories can take tens of
+            # seconds to paginate (e.g. ~55k matches took ~28s in practice), and a
+            # fixed-duration flash would vanish long before the fetch resolves,
+            # making it look broken. _on_filter_resolved/_on_filter_failed replace
+            # this text once the fetch actually completes.
+            self._show_filter_status(f"Loading “{suggestion.display}”…")
+
+    def _apply_filter_paths(self, suggestion: Suggestion, relative_paths):
+        self._pending_filter_label = None
+        self._pending_filter_suggestion = None
+        matches = [self._entries_by_relative_path[p] for p in relative_paths if p in self._entries_by_relative_path]
+        self._finish_apply_filter(suggestion, matches)
+
+    def _finish_apply_filter(self, suggestion: Suggestion, matches: list[PhotoEntry]):
+        if not matches:
+            self._flash_filter_badge(f"No photos found for “{suggestion.display}”")
+            return
+        self.active_filter = suggestion
+        self._active_filter_count = len(matches)
+        self.playlist = Playlist(matches)
+        self._update_filter_badge()
+        if self.remote_control is not None:
+            self.remote_control.set_state(active_filter=suggestion.display, active_filter_count=len(matches))
+        self.next_photo()
+
+    def _clear_filter(self):
+        was_pending = self._pending_filter_label is not None
+        self._pending_filter_label = None  # invalidate any in-flight apply so it can't re-apply after a clear
+        self._pending_filter_suggestion = None
+        if self.active_filter is None:
+            if was_pending:
+                self._update_filter_badge()  # clears a "Loading…" status left over from the cancelled fetch
+            return
+        self.active_filter = None
+        self.playlist = Playlist(self.all_entries)
+        self._update_filter_badge()
+        if self.remote_control is not None:
+            self.remote_control.set_state(active_filter=None, active_filter_count=None)
+        self.next_photo()
+
+    def _on_categories_loaded(self, suggestions: list[Suggestion]):
+        self._categories_error = None
+        self._rebuild_filter_suggestions()
+        if self.filter_picker_visible:
+            self._filter_cursor = self._initial_filter_cursor()
+            self._render_filter_picker()
+
+    def _on_categories_failed(self, message: str):
+        self._categories_error = message
+        if self.filter_picker_visible:
+            self._render_filter_picker()
+
+    def _on_location_resolved(self, key: str, place_name: str):
+        """Fires on every geocode resolution, including ones triggered
+        purely by caption display (not the filter picker) - the location
+        suggestion list grows opportunistically as the slideshow naturally
+        visits new places, with no dedicated bulk-resolve step."""
+        self._rebuild_filter_suggestions()
+        if self.filter_picker_visible:
+            self._render_filter_picker()
+
+    def _on_filter_resolved(self, label: str, relative_paths):
+        if label != self._pending_filter_label:
+            return  # superseded by a newer selection or a clear - discard, like _on_inference_resolved's path check
+        self._apply_filter_paths(self._pending_filter_suggestion, relative_paths)
+
+    def _on_filter_failed(self, label: str, message: str):
+        if label != self._pending_filter_label:
+            return
+        self._pending_filter_label = None
+        self._pending_filter_suggestion = None
+        self._flash_filter_badge(f"Couldn't load “{label}”: {message}")
+
+    def _find_suggestion(self, display: str) -> Suggestion | None:
+        # Matched against .display, not .label: that's what the remote control's
+        # word datalist actually shows/sends (e.g. "Steve (face)", not "Steve").
+        return next((s for s in self._filter_suggestions if s.display == display), None)
+
+    def _on_remote_filter_selected(self, word: str):
+        word = word.strip()
+        if not word:
+            self.apply_filter(None)
+            return
+        self.apply_filter(self._find_suggestion(word) or Suggestion(label=word, kind="?", count=0))
+
+    def _update_filter_badge(self):
+        if self.active_filter is None:
+            self.filter_badge.hide()
+        else:
+            self.filter_badge.setText(
+                f"Filtered: {self.active_filter.display} · {self._active_filter_count} photos  (f to change)"
+            )
+            self.filter_badge.show()
+        self._position_filter_badge()
+
+    def _flash_filter_badge(self, text: str):
+        self._show_filter_status(text)
+        QTimer.singleShot(3000, self._update_filter_badge)  # reverts to the persistent state (hidden or active-filter text)
+
+    def _show_filter_status(self, text: str):
+        self.filter_badge.setText(text)
+        self.filter_badge.show()
+        self._position_filter_badge()
+
     # -- scheduling -------------------------------------------------------
 
     def _timer_should_run(self) -> bool:
         return (
             not self.timer_paused and not self.blanked and not self.exif_visible and not self.help_visible
+            and not self.filter_picker_visible
         )
 
     def _update_timer_state(self):
@@ -561,6 +866,10 @@ class SlideshowWindow(QWidget):
         if entry.is_video:
             lines.append("Video: still frame shown, EXIF not applicable")
 
+        if self.inference is not None:
+            lines.append("")
+            lines.extend(self._inference_lines(entry))
+
         lines.append("")
         lines.append("EXIF tags:")
         exif_rows = [] if entry.is_video else read_exif_dump(entry.path)
@@ -572,6 +881,35 @@ class SlideshowWindow(QWidget):
 
         self.exif_content.setText("\n".join(lines))
         self._update_download_qr(entry)
+
+    def _inference_lines(self, entry: PhotoEntry) -> list[str]:
+        """Scene/object/face detection lines for the EXIF overlay, from the
+        LAN inference service (see inference.py). `self.inference` must be
+        set - callers check that first."""
+        result = self.inference.lookup(entry)
+        if result is None:
+            return ["Scene/objects/faces: looking up…"]
+        if result.error and not (result.scenes or result.objects or result.faces):
+            return [f"Scene/objects/faces: unavailable ({result.error})"]
+
+        lines = []
+        if result.scenes:
+            top = ", ".join(f"{s['label']} {s['confidence'] * 100:.0f}%" for s in result.scenes[:3])
+            lines.append(f"Scene: {top}")
+        if result.objects:
+            objs = ", ".join(f"{o['label']} {o['confidence'] * 100:.0f}%" for o in result.objects)
+            lines.append(f"Objects: {objs}")
+        if result.faces:
+            faces = ", ".join(f"{f['name'] or 'unknown'} {f['confidence'] * 100:.0f}%" for f in result.faces)
+            lines.append(f"Faces: {faces}")
+        if not lines:
+            lines.append("Scene/objects/faces: nothing detected")
+        return lines
+
+    def _on_inference_resolved(self, path: str, result: InferenceResult):
+        entry = getattr(self, "current_entry", None)
+        if self.exif_visible and entry is not None and entry.path == path:
+            self._update_exif_panel()
 
     def _update_download_qr(self, entry: PhotoEntry):
         if self.download_server is None:
@@ -621,6 +959,7 @@ class SlideshowWindow(QWidget):
         self._position_pause_indicator()
         self._position_video_badge()
         self._position_exif_panel()
+        self._position_filter_panel()
         self._position_cast_badge()
         self._position_remote_qr()
         self._position_help()
@@ -655,6 +994,16 @@ class SlideshowWindow(QWidget):
         self.remote_qr_label.raise_()
         self.remote_qr_caption.adjustSize()
         self.remote_qr_caption.move(margin, top + self.remote_qr_label.height() + 4)
+        self._position_filter_badge()
+
+    def _position_filter_badge(self):
+        margin = 24
+        top = margin + (self.cast_badge.height() + 8 if self.cast_badge.isVisible() else 0)
+        if self.remote_qr_label.isVisible():
+            top += self.remote_qr_label.height() + 4 + self.remote_qr_caption.height() + 8
+        self.filter_badge.adjustSize()
+        self.filter_badge.move(margin, top)
+        self.filter_badge.raise_()
         self.remote_qr_caption.raise_()
 
     def _position_video_badge(self):
@@ -671,10 +1020,31 @@ class SlideshowWindow(QWidget):
         self.exif_panel.setGeometry(margin, margin, self.width() - 2 * margin, self.height() - 2 * margin)
         self.exif_panel.raise_()
 
+    def _position_filter_panel(self):
+        margin = 40
+        self.filter_panel.setGeometry(margin, margin, self.width() - 2 * margin, self.height() - 2 * margin)
+        self.filter_panel.raise_()
+
+    def _confirm_quit(self):
+        """A stray Esc/q on a kiosk with a keyboard nearby otherwise takes
+        the whole slideshow down with no way to notice why - unlike the
+        remote control's Quit button, which already confirms via a JS
+        confirm() dialog before sending the command."""
+        self.timer.stop()
+        answer = QMessageBox.question(
+            self, "Quit Photo Slideshow", "Quit the slideshow?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.close()
+        else:
+            self._update_timer_state()
+
     def keyPressEvent(self, event):
         key = event.key()
         if key in (Qt.Key.Key_Escape, Qt.Key.Key_Q):
-            self.close()
+            self._confirm_quit()
         elif key == Qt.Key.Key_Right:
             self.next_photo()
         elif key == Qt.Key.Key_Left:
@@ -689,9 +1059,25 @@ class SlideshowWindow(QWidget):
             self.rotate_current()
         elif key == Qt.Key.Key_H:
             self.toggle_help()
+        elif key == Qt.Key.Key_F:
+            self.toggle_filter_picker()
+        elif self.filter_picker_visible and key == Qt.Key.Key_Up:
+            self._move_filter_cursor(-1)
+        elif self.filter_picker_visible and key == Qt.Key.Key_Down:
+            self._move_filter_cursor(1)
+        elif self.filter_picker_visible and key == Qt.Key.Key_PageUp:
+            self._move_filter_cursor(-FILTER_PAGE_STEP)
+        elif self.filter_picker_visible and key == Qt.Key.Key_PageDown:
+            self._move_filter_cursor(FILTER_PAGE_STEP)
+        elif self.filter_picker_visible and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._apply_filter_picker_selection()
 
     def closeEvent(self, event):
         self.geocoder.stop()
+        if self.inference is not None:
+            self.inference.stop()
+        if self.classify is not None:
+            self.classify.stop()
         if self.download_server is not None:
             self.download_server.stop()
         if self.cast_session is not None and self.casting:

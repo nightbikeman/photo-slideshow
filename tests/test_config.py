@@ -12,6 +12,8 @@ def _args(**overrides) -> argparse.Namespace:
         dir=None, interval=None, fade_ms=None, cache_dir=None,
         rebuild_index=None, min_size=None, contact=None,
         exclude=None, active_hours=None,
+        inference_host=None, inference_image_port=None, inference_scene_port=None,
+        inference_classify_port=None,
     )
     base.update(overrides)
     return argparse.Namespace(**base)
@@ -71,3 +73,30 @@ def test_parse_active_hours_none_is_none():
 def test_parse_active_hours_invalid_raises():
     with pytest.raises(ValueError):
         parse_active_hours("garbage")
+
+
+def test_inference_host_defaults_to_disabled():
+    settings = resolve_settings(_args(dir="/photos"), {})
+    assert settings.inference_host is None
+    assert settings.inference_image_port == 8092
+    assert settings.inference_scene_port == 8093
+    assert settings.inference_classify_port == 8095
+
+
+def test_inference_host_from_config_and_cli():
+    config = {"inference_host": "192.168.1.109"}
+    settings = resolve_settings(_args(dir="/photos"), config)
+    assert settings.inference_host == "192.168.1.109"
+
+    settings = resolve_settings(_args(dir="/photos", inference_host="10.0.0.5", inference_scene_port=9000), config)
+    assert settings.inference_host == "10.0.0.5"
+    assert settings.inference_scene_port == 9000
+
+
+def test_inference_classify_port_from_config_and_cli():
+    config = {"inference_classify_port": 9095}
+    settings = resolve_settings(_args(dir="/photos"), config)
+    assert settings.inference_classify_port == 9095
+
+    settings = resolve_settings(_args(dir="/photos", inference_classify_port=9200), config)
+    assert settings.inference_classify_port == 9200

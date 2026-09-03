@@ -43,6 +43,12 @@ PAGE_HTML = """<!doctype html>
   .danger { background: #4a1515; }
   .danger:active { background: #6a1e1e; }
   #status { text-align: center; font-size: 13px; opacity: 0.6; min-height: 16px; }
+  #filterPanel { display: none; flex-direction: column; gap: 10px; }
+  #filterPanel input {
+    font-size: 16px; padding: 12px; border-radius: 8px; border: none;
+    background: #222; color: #fff; width: 100%; box-sizing: border-box;
+  }
+  #filterPanel .row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 </style>
 </head>
 <body>
@@ -53,6 +59,15 @@ PAGE_HTML = """<!doctype html>
   <button data-action="next">⏭ Next</button>
   <button class="wide" data-action="rotate">↻ Rotate</button>
   <button class="wide" data-action="cast" id="castBtn">📺 Cast</button>
+  <button class="wide" id="filterToggleBtn">🔎 Filter</button>
+  <div id="filterPanel">
+    <input id="filterInput" list="wordList" placeholder="Type or pick a word…">
+    <datalist id="wordList"></datalist>
+    <div class="row">
+      <button id="filterApplyBtn">Apply</button>
+      <button id="filterClearBtn">Clear</button>
+    </div>
+  </div>
   <button class="wide danger" data-action="quit" id="quitBtn">⏻ Quit slideshow</button>
 </div>
 <div id="status"></div>
@@ -62,11 +77,50 @@ async function sendCommand(action) {
   if (res.ok) applyState(await res.json());
 }
 
+async function sendFilter(word) {
+  const res = await fetch("/filter", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ word: word }),
+  });
+  if (res.ok) applyState(await res.json());
+}
+
+async function loadWords() {
+  try {
+    const res = await fetch("/words");
+    if (!res.ok) return;
+    const { words } = await res.json();
+    const list = document.getElementById("wordList");
+    list.innerHTML = "";
+    words.forEach((w) => {
+      const opt = document.createElement("option");
+      opt.value = w.display;
+      list.appendChild(opt);
+    });
+  } catch (e) {}
+}
+
+document.getElementById("filterToggleBtn").addEventListener("click", () => {
+  const panel = document.getElementById("filterPanel");
+  panel.style.display = panel.style.display === "flex" ? "none" : "flex";
+});
+document.getElementById("filterApplyBtn").addEventListener("click", () => {
+  sendFilter(document.getElementById("filterInput").value);
+});
+document.getElementById("filterClearBtn").addEventListener("click", () => {
+  document.getElementById("filterInput").value = "";
+  sendFilter("");
+});
+
 function applyState(state) {
   document.getElementById("pauseBtn").textContent = state.paused ? "▶ Resume" : "⏸ Pause";
   const castBtn = document.getElementById("castBtn");
   castBtn.disabled = !state.cast_available;
   castBtn.textContent = state.casting ? "📺 Stop casting" : "📺 Start casting";
+  document.getElementById("status").textContent = state.active_filter
+    ? `Filtered: ${state.active_filter} · ${state.active_filter_count} photos`
+    : "";
 }
 
 async function pollStatus() {
@@ -88,6 +142,7 @@ document.querySelectorAll("button[data-action]").forEach((btn) => {
 
 pollStatus();
 setInterval(pollStatus, 3000);
+loadWords();
 </script>
 </body>
 </html>
@@ -111,6 +166,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_html(PAGE_HTML)
         elif self.path == "/status":
             self._send_json(self.server.owner.get_state())
+        elif self.path == "/words":
+            self._send_json({"words": self.server.owner.get_words()})
         else:
             self.send_error(404)
 
@@ -121,7 +178,24 @@ class _Handler(BaseHTTPRequestHandler):
                 self.server.owner.command.emit(action)
                 self._send_json(self.server.owner.get_state())
                 return
+        elif self.path == "/filter":
+            word = self._read_json_body().get("word")
+            if word is not None and not isinstance(word, str):
+                self.send_error(400)
+                return
+            self.server.owner.filter_selected.emit((word or "").strip())
+            self._send_json(self.server.owner.get_state())
+            return
         self.send_error(404)
+
+    def _read_json_body(self) -> dict:
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        if length <= 0:
+            return {}
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return {}
 
     def _send_html(self, html: str):
         data = html.encode("utf-8")
@@ -142,10 +216,15 @@ class _Handler(BaseHTTPRequestHandler):
 
 class RemoteControlServer(QObject):
     command = Signal(str)  # one of ACTIONS
+    filter_selected = Signal(str)  # a category word from /photos, or "" to clear
 
     def __init__(self, port: int):
         super().__init__()
-        self._state = {"paused": False, "casting": False, "cast_available": False}
+        self._state = {
+            "paused": False, "casting": False, "cast_available": False,
+            "active_filter": None, "active_filter_count": None,
+        }
+        self._words: list[dict] = []
         self._lock = threading.Lock()
         self._httpd = _Server(("0.0.0.0", port), _Handler, owner=self)
         self.port = self._httpd.server_port  # actual bound port, may differ from `port` if 0 (OS-assigned)
@@ -171,6 +250,14 @@ class RemoteControlServer(QObject):
     def get_state(self) -> dict:
         with self._lock:
             return dict(self._state)
+
+    def set_words(self, words: list[dict]):
+        with self._lock:
+            self._words = list(words)
+
+    def get_words(self) -> list[dict]:
+        with self._lock:
+            return list(self._words)
 
     def build_url(self) -> str:
         return f"http://{local_ip()}:{self.port}/"

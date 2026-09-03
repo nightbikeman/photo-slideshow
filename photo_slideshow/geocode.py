@@ -66,6 +66,13 @@ class Geocoder(QObject):
             self._queue.put((lat, lon))
         return None
 
+    def cached_place(self, lat: float, lon: float) -> str | None:
+        """Read-only cache check - unlike lookup(), never enqueues a
+        background request. Used to aggregate already-resolved place names
+        for the 'f' filter's location suggestions without triggering new
+        network activity."""
+        return self._cache.get(cache_key(lat, lon))
+
     def stop(self):
         self._stop.set()
 
