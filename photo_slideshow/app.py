@@ -803,10 +803,23 @@ class SlideshowWindow(QWidget):
     def _show_entry(self, entry: PhotoEntry):
         display_path = _display_path(entry)
         pixmap = self._pixmap_cache.get(display_path)
-        if pixmap is None and display_path not in self._inflight_preloads:
-            pixmap = load_pixmap(display_path)
-            self._pixmap_cache[display_path] = pixmap
-        self._apply_pixmap(pixmap)
+        if pixmap is None:
+            if display_path in self._inflight_preloads:
+                # Already being decoded in the background (scheduled as an
+                # earlier "next photo" preload) - don't redundantly decode
+                # it again here. _on_preloaded() applies the real pixmap
+                # once that finishes, as long as this is still the entry on
+                # screen at that point; without that, navigating here before
+                # the preload finished would show "could not load image"
+                # permanently; it'd only self-correct if you navigated away
+                # and back, which just gives the preload time to finish.
+                self._show_loading_placeholder()
+            else:
+                pixmap = load_pixmap(display_path)
+                self._pixmap_cache[display_path] = pixmap
+                self._apply_pixmap(pixmap)
+        else:
+            self._apply_pixmap(pixmap)
         self._update_caption(entry)
         self.video_badge.setVisible(entry.is_video)
         if entry.is_video:
@@ -815,6 +828,10 @@ class SlideshowWindow(QWidget):
             self._update_exif_panel()
         if self.casting:
             self._push_to_cast(entry)
+
+    def _show_loading_placeholder(self):
+        self.image_label.setText("Loading…")
+        self.image_label.setStyleSheet("color: gray; font-size: 20px;")
 
     def _apply_pixmap(self, pixmap: QPixmap | None):
         if pixmap is None:
@@ -952,6 +969,9 @@ class SlideshowWindow(QWidget):
     def _on_preloaded(self, path: str, pixmap: QPixmap | None):
         self._inflight_preloads.discard(path)
         self._pixmap_cache[path] = pixmap
+        current = getattr(self, "current_entry", None)
+        if current is not None and path == _display_path(current):
+            self._apply_pixmap(pixmap)  # this finished after _show_entry already moved past it - catch up now
         if len(self._pixmap_cache) > PRELOAD_CACHE_SIZE:
             oldest = next(iter(self._pixmap_cache))
             current = getattr(self, "current_entry", None)

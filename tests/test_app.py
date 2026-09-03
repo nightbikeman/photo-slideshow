@@ -70,6 +70,40 @@ def test_load_pixmap_rotates_per_exif_orientation(qapp, tmp_path):
     assert (pixmap.width(), pixmap.height()) == (50, 100)
 
 
+def test_display_self_corrects_once_a_racing_preload_finishes(qapp, tmp_path):
+    """Regression test: navigating to a photo whose background preload was
+    already in flight (e.g. from rapid arrow-key presses outrunning the
+    single-photo-ahead preload) used to permanently show "(could not load
+    image)" - _show_entry() would see it as neither cached nor eligible for
+    a fresh synchronous load, and nothing ever revisited the display once
+    the in-flight preload actually completed. Only navigating away and
+    back "fixed" it, by which point the preload had finished."""
+    entries = _entries_with_real_images(tmp_path)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+        )
+        try:
+            target = next(e for e in entries if e is not win.current_entry)
+            display_path = target.path
+            win._pixmap_cache.pop(display_path, None)
+            win._inflight_preloads.add(display_path)  # simulate a still-running background preload
+
+            win._advance(target, animate=False)
+            assert "Loading" in win.image_label.text()
+
+            real_pixmap = load_pixmap(display_path)
+            win._on_preloaded(display_path, real_pixmap)
+
+            assert win.image_label.text() == ""
+            assert win.image_label.pixmap() is not None and not win.image_label.pixmap().isNull()
+        finally:
+            win.close()
+
+
 # -- Playlist ---------------------------------------------------------------
 
 def test_playlist_never_repeats_across_reshuffle_boundary():
