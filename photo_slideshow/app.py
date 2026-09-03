@@ -11,7 +11,7 @@ from pathlib import Path
 import qrcode
 from PIL import Image, ImageOps
 from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, QRunnable, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QFontMetrics, QImage, QPixmap, QTransform
+from PySide6.QtGui import QFontMetrics, QImage, QImageReader, QPixmap, QTransform
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMessageBox, QScrollArea, QVBoxLayout, QWidget
 
 from .chromecast import CastSession, render_captioned_image
@@ -83,11 +83,16 @@ def pil_to_qpixmap(img: Image.Image) -> QPixmap:
 
 def load_pixmap(path: str) -> QPixmap | None:
     """Loads an image file as a QPixmap, auto-rotating per EXIF orientation.
-    Falls back to Pillow (needed for formats like HEIC that Qt can't decode
-    on its own)."""
-    pixmap = QPixmap(path)
-    if not pixmap.isNull():
-        return pixmap
+    Plain `QPixmap(path)` does NOT do this - Qt only applies EXIF
+    orientation if explicitly asked via QImageReader.setAutoTransform, so
+    that's used here instead (portrait photos taken with the camera turned
+    sideways would otherwise render sideways). Falls back to Pillow (needed
+    for formats like HEIC that Qt can't decode on its own)."""
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    image = reader.read()
+    if not image.isNull():
+        return QPixmap.fromImage(image)
 
     try:
         with Image.open(path) as img:

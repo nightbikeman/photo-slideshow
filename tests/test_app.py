@@ -9,7 +9,7 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent
 
 from photo_slideshow import app as app_mod
-from photo_slideshow.app import Playlist, SlideshowWindow
+from photo_slideshow.app import Playlist, SlideshowWindow, load_pixmap
 from photo_slideshow.classify import Suggestion
 from photo_slideshow.indexer import PhotoEntry
 
@@ -45,6 +45,29 @@ def window(qapp, tmp_path):
         )
         yield win
         win.close()
+
+
+# -- image loading -----------------------------------------------------
+
+def test_load_pixmap_rotates_per_exif_orientation(qapp, tmp_path):
+    """Regression test: plain QPixmap(path) ignores EXIF orientation
+    entirely (Qt only applies it when explicitly asked via
+    QImageReader.setAutoTransform), so a portrait photo stored with
+    landscape pixel data plus a rotation tag would otherwise render
+    sideways for every photo that Qt can decode directly - i.e. nearly
+    all of them, not just the rare ones that fall through to the Pillow
+    fallback."""
+    import piexif
+    from PIL import Image
+
+    path = tmp_path / "sideways.jpg"
+    Image.new("RGB", (100, 50), color=(200, 50, 50)).save(
+        path, exif=piexif.dump({"0th": {piexif.ImageIFD.Orientation: 6}})
+    )
+
+    pixmap = load_pixmap(str(path))
+    assert pixmap is not None and not pixmap.isNull()
+    assert (pixmap.width(), pixmap.height()) == (50, 100)
 
 
 # -- Playlist ---------------------------------------------------------------
