@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import html
 import random
+import sys
 from datetime import datetime, time as dt_time
 from pathlib import Path
 
@@ -87,18 +88,26 @@ def load_pixmap(path: str) -> QPixmap | None:
     orientation if explicitly asked via QImageReader.setAutoTransform, so
     that's used here instead (portrait photos taken with the camera turned
     sideways would otherwise render sideways). Falls back to Pillow (needed
-    for formats like HEIC that Qt can't decode on its own)."""
+    for formats like HEIC that Qt can't decode on its own) and retries once
+    on failure - observed intermittent single-shot decode failures for HEIC
+    under real usage (not reproducible in isolation or under deliberate
+    concurrency stress, so likely a transient hiccup in the underlying
+    libheif binding) that succeeded on a bare retry."""
     reader = QImageReader(path)
     reader.setAutoTransform(True)
     image = reader.read()
     if not image.isNull():
         return QPixmap.fromImage(image)
 
-    try:
-        with Image.open(path) as img:
-            return pil_to_qpixmap(ImageOps.exif_transpose(img))
-    except Exception:
-        return None
+    last_exc: Exception | None = None
+    for _ in range(2):
+        try:
+            with Image.open(path) as img:
+                return pil_to_qpixmap(ImageOps.exif_transpose(img))
+        except Exception as exc:
+            last_exc = exc
+    print(f"load_pixmap: giving up on {path!r} after retry: {last_exc!r}", file=sys.stderr)
+    return None
 
 
 class _PreloadSignal(QObject):

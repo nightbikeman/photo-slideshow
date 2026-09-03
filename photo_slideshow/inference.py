@@ -43,15 +43,23 @@ def _encode_for_upload(path: str) -> bytes:
     """Re-encodes the image as a downscaled JPEG - the services' own test
     page uploads File objects straight from a browser, but originals here
     may be HEIC or larger than the 8MB request cap PIL/Qt already had to
-    handle for local display anyway."""
-    with Image.open(path) as img:
-        img = img.convert("RGB")
-        if max(img.size) > MAX_DIMENSION:
-            scale = MAX_DIMENSION / max(img.size)
-            img = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))))
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=JPEG_QUALITY)
-        return buf.getvalue()
+    handle for local display anyway. Retries once: intermittent single-shot
+    HEIC decode failures have been observed under real usage (see
+    app.py's load_pixmap) that succeeded on a bare retry."""
+    last_exc: Exception | None = None
+    for _ in range(2):
+        try:
+            with Image.open(path) as img:
+                img = img.convert("RGB")
+                if max(img.size) > MAX_DIMENSION:
+                    scale = MAX_DIMENSION / max(img.size)
+                    img = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))))
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=JPEG_QUALITY)
+                return buf.getvalue()
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc
 
 
 class InferenceService(QObject):

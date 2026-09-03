@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from PIL import Image
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent
 
@@ -58,7 +59,6 @@ def test_load_pixmap_rotates_per_exif_orientation(qapp, tmp_path):
     all of them, not just the rare ones that fall through to the Pillow
     fallback."""
     import piexif
-    from PIL import Image
 
     path = tmp_path / "sideways.jpg"
     Image.new("RGB", (100, 50), color=(200, 50, 50)).save(
@@ -247,7 +247,7 @@ def _entries_under_pictures(tmp_path, n=3) -> list[PhotoEntry]:
     entries = []
     for i in range(n):
         p = pictures / f"{i}.jpg"
-        p.write_bytes(f"fake jpeg {i}".encode())
+        Image.new("RGB", (64, 64), color=(100 + i, 100, 100)).save(p)
         entries.append(PhotoEntry(path=str(p), mtime=0, size=0, taken_ts=1000.0 + i, lat=None, lon=None))
     return entries
 
@@ -538,7 +538,7 @@ def _entries_with_locations(tmp_path, coords) -> list[PhotoEntry]:
     entries = []
     for i, (lat, lon) in enumerate(coords):
         p = pictures / f"{i}.jpg"
-        p.write_bytes(f"fake jpeg {i}".encode())
+        Image.new("RGB", (64, 64), color=(100 + i, 100, 100)).save(p)
         entries.append(PhotoEntry(path=str(p), mtime=0, size=0, taken_ts=1000.0 + i, lat=lat, lon=lon))
     return entries
 
@@ -628,7 +628,7 @@ def _entries_with_real_files(tmp_path, n=3) -> list[PhotoEntry]:
     entries = []
     for i in range(n):
         p = tmp_path / f"photo{i}.jpg"
-        p.write_bytes(f"fake jpeg {i}".encode())
+        Image.new("RGB", (64, 64), color=(100 + i, 100, 100)).save(p)
         entries.append(PhotoEntry(path=str(p), mtime=0, size=0, taken_ts=1000.0 + i, lat=None, lon=None))
     return entries
 
@@ -695,8 +695,6 @@ def test_no_download_server_hides_qr_section(window):
 # -- Chromecast -------------------------------------------------------------
 
 def _entries_with_real_images(tmp_path, n=3) -> list[PhotoEntry]:
-    from PIL import Image
-
     entries = []
     for i in range(n):
         p = tmp_path / f"photo{i}.jpg"
