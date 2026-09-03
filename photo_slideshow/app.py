@@ -536,12 +536,13 @@ class SlideshowWindow(QWidget):
 
     def _rebuild_filter_suggestions(self):
         """Merges the classify service's scene/object/face categories with
-        already-resolved location names into one list, sorted by match
-        count. Locations are never fetched eagerly - they only reflect
-        whatever the Geocoder has already resolved (from captions shown
-        during normal browsing, persisted permanently across restarts), so
-        this list grows organically over a long-running session instead of
-        up front blocking on thousands of rate-limited Nominatim lookups."""
+        already-resolved location names into one list, sorted
+        alphabetically by display text. Locations are never fetched
+        eagerly - they only reflect whatever the Geocoder has already
+        resolved (from captions shown during normal browsing, persisted
+        permanently across restarts), so this list grows organically over
+        a long-running session instead of up front blocking on thousands
+        of rate-limited Nominatim lookups."""
         location_counts: dict[str, int] = {}
         for entry in self.all_entries:
             if entry.lat is None or entry.lon is None:
@@ -552,7 +553,7 @@ class SlideshowWindow(QWidget):
 
         merged = list(self.classify.cached_categories() or []) if self.classify is not None else []
         merged += [Suggestion(label=name, kind="location", count=count) for name, count in location_counts.items()]
-        merged.sort(key=lambda s: s.count, reverse=True)
+        merged.sort(key=lambda s: s.display.casefold())
         self._filter_suggestions = merged
         self._push_filter_words_to_remote()
 

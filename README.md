@@ -236,8 +236,8 @@ a separate companion service on `--inference-classify-port` (default
 than one photo at a time like the `i` overlay's detectors. It exposes two
 endpoints: `/categories` (every scene/object/face label it knows, with how
 many photos match each) and `/photos?category=<label>` (which photos match
-one label). The `f` picker merges all three label types into one list
-sorted by match count, with face labels marked (e.g. "Steve (face)"); the
+one label). The `f` picker merges all three label types into one
+alphabetically-sorted list, with face labels marked (e.g. "Steve (face)"); the
 service's own bucket of *unrecognized* faces is excluded from suggestions
 since it isn't a meaningful word to filter by. Selecting one fetches every
 matching photo (paginated in the background for popular categories) and

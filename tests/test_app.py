@@ -344,6 +344,30 @@ def test_f_key_opens_picker_and_lists_categories(qapp, tmp_path):
             win.close()
 
 
+def test_filter_suggestions_sorted_alphabetically_not_by_count(qapp, tmp_path):
+    entries = _entries_under_pictures(tmp_path)
+    payload = {
+        "scene": [{"label": "zoo", "count": 100}, {"label": "art", "count": 1}],
+        "object": [{"label": "mountain", "count": 50}],
+        "face": [],
+    }
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch("photo_slideshow.classify.requests.get", return_value=_fake_classify_response(payload)):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            inference_host="192.168.1.109",
+            photo_root=tmp_path,
+        )
+        try:
+            assert _wait_until(lambda: len(win._filter_suggestions) == 3, qapp)
+            assert [s.label for s in win._filter_suggestions] == ["art", "mountain", "zoo"]
+        finally:
+            win.close()
+
+
 def test_enter_applies_filter_and_narrows_playlist(qapp, tmp_path):
     entries = _entries_under_pictures(tmp_path)
     with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
