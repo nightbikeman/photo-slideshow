@@ -39,10 +39,14 @@ PAGE_HTML = """<!doctype html>
   }
   button:active { background: #3a3a3a; }
   button:disabled { opacity: 0.35; }
+  button.pending { opacity: 0.5; }
+  button.cmd-ok { background: #1f5c2e; }
+  button.cmd-err { background: #7a1f1f; }
   .wide { grid-column: 1 / -1; }
   .danger { background: #4a1515; }
   .danger:active { background: #6a1e1e; }
   #status { text-align: center; font-size: 13px; opacity: 0.6; min-height: 16px; }
+  #connDot { font-size: 12px; vertical-align: middle; transition: color 0.2s, opacity 0.2s; }
   #filterPanel { display: none; flex-direction: column; gap: 10px; }
   #filterPanel input {
     font-size: 16px; padding: 12px; border-radius: 8px; border: none;
@@ -52,7 +56,7 @@ PAGE_HTML = """<!doctype html>
 </style>
 </head>
 <body>
-<h1>Photo Slideshow Remote</h1>
+<h1>Photo Slideshow Remote <span id="connDot" style="opacity:0.4;">●</span></h1>
 <div class="grid">
   <button class="wide" data-action="pause" id="pauseBtn">⏯ Pause / Resume</button>
   <button data-action="prev">⏮ Previous</button>
@@ -72,18 +76,59 @@ PAGE_HTML = """<!doctype html>
 </div>
 <div id="status"></div>
 <script>
-async function sendCommand(action) {
-  const res = await fetch("/cmd/" + action, { method: "POST" });
-  if (res.ok) applyState(await res.json());
+function setConnected(ok) {
+  const dot = document.getElementById("connDot");
+  dot.style.color = ok ? "#2ecc71" : "#e74c3c";
+  dot.style.opacity = ok ? "0.4" : "1";
 }
 
-async function sendFilter(word) {
-  const res = await fetch("/filter", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ word: word }),
-  });
-  if (res.ok) applyState(await res.json());
+function flashButton(btn, cls) {
+  if (!btn) return;
+  btn.classList.remove("pending", "cmd-ok", "cmd-err");
+  btn.classList.add(cls);
+  if (cls !== "pending") setTimeout(() => btn.classList.remove(cls), 500);
+}
+
+// Every button press gets a definite outcome shown ON the button itself
+// (pending -> green tick or red flash), not just silence until the next
+// 3-second poll - and a network/server failure is now visibly different
+// from "nothing happened yet" instead of being swallowed silently.
+async function sendCommand(action, btn) {
+  flashButton(btn, "pending");
+  try {
+    const res = await fetch("/cmd/" + action, { method: "POST" });
+    if (res.ok) {
+      applyState(await res.json());
+      flashButton(btn, "cmd-ok");
+      setConnected(true);
+    } else {
+      flashButton(btn, "cmd-err");
+    }
+  } catch (e) {
+    flashButton(btn, "cmd-err");
+    setConnected(false);
+  }
+}
+
+async function sendFilter(word, btn) {
+  flashButton(btn, "pending");
+  try {
+    const res = await fetch("/filter", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ word: word }),
+    });
+    if (res.ok) {
+      applyState(await res.json());
+      flashButton(btn, "cmd-ok");
+      setConnected(true);
+    } else {
+      flashButton(btn, "cmd-err");
+    }
+  } catch (e) {
+    flashButton(btn, "cmd-err");
+    setConnected(false);
+  }
 }
 
 async function loadWords() {
@@ -105,12 +150,12 @@ document.getElementById("filterToggleBtn").addEventListener("click", () => {
   const panel = document.getElementById("filterPanel");
   panel.style.display = panel.style.display === "flex" ? "none" : "flex";
 });
-document.getElementById("filterApplyBtn").addEventListener("click", () => {
-  sendFilter(document.getElementById("filterInput").value);
+document.getElementById("filterApplyBtn").addEventListener("click", (e) => {
+  sendFilter(document.getElementById("filterInput").value, e.currentTarget);
 });
-document.getElementById("filterClearBtn").addEventListener("click", () => {
+document.getElementById("filterClearBtn").addEventListener("click", (e) => {
   document.getElementById("filterInput").value = "";
-  sendFilter("");
+  sendFilter("", e.currentTarget);
 });
 
 function applyState(state) {
@@ -126,8 +171,15 @@ function applyState(state) {
 async function pollStatus() {
   try {
     const res = await fetch("/status");
-    if (res.ok) applyState(await res.json());
-  } catch (e) {}
+    if (res.ok) {
+      applyState(await res.json());
+      setConnected(true);
+    } else {
+      setConnected(false);
+    }
+  } catch (e) {
+    setConnected(false);
+  }
 }
 
 document.querySelectorAll("button[data-action]").forEach((btn) => {
@@ -136,7 +188,7 @@ document.querySelectorAll("button[data-action]").forEach((btn) => {
     if (action === "quit") {
       if (!confirm("Quit the slideshow app?")) return;
     }
-    sendCommand(action);
+    sendCommand(action, btn);
   });
 });
 
