@@ -11,7 +11,7 @@ from pathlib import Path
 
 import qrcode
 from PIL import Image, ImageOps
-from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPropertyAnimation, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QImage, QImageReader, QPixmap, QTransform
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMessageBox, QScrollArea, QVBoxLayout, QWidget
 
@@ -184,6 +184,11 @@ class SlideshowWindow(QWidget):
         super().__init__()
         self.setWindowTitle("Photo Slideshow")
         self.setStyleSheet("background-color: black;")
+        # Plain QWidget defaults to Qt.NoFocus, so without this, whether
+        # keyPressEvent ever fires is basically down to luck - implicit
+        # focus assignment on show, easily lost after the quit-confirmation
+        # dialog closes or the window loses/regains OS-level activation.
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.fade_ms = fade_ms
         self.interval_ms = interval_ms
         self.active_hours = active_hours
@@ -349,6 +354,7 @@ class SlideshowWindow(QWidget):
         self.exif_panel.setWidgetResizable(True)
         self.exif_panel.setStyleSheet("QScrollArea { background-color: rgba(0, 0, 0, 200); border: none; }")
         self.exif_panel.viewport().setStyleSheet("background: transparent;")
+        self.exif_panel.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # never steal keyboard focus from the window itself
         self.exif_panel.hide()
 
         self.filter_picker_visible = False
@@ -367,6 +373,7 @@ class SlideshowWindow(QWidget):
         self.filter_panel.setWidgetResizable(True)
         self.filter_panel.setStyleSheet("QScrollArea { background-color: rgba(0, 0, 0, 200); border: none; }")
         self.filter_panel.viewport().setStyleSheet("background: transparent;")
+        self.filter_panel.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # never steal keyboard focus from the window itself
         self.filter_panel.hide()
 
         self.filter_badge = QLabel(self)
@@ -394,6 +401,7 @@ class SlideshowWindow(QWidget):
         self._check_active_hours()
 
         self.showFullScreen()
+        self.setFocus()
         self._advance(self.playlist.next(), animate=False)
 
     # -- navigation -----------------------------------------------------
@@ -1138,6 +1146,19 @@ class SlideshowWindow(QWidget):
             self.close()
         else:
             self._update_timer_state()
+            self.setFocus()  # the modal dialog just had it; belt-and-suspenders on top of changeEvent()
+
+    def changeEvent(self, event):
+        """Reclaims keyboard focus whenever this window becomes the active
+        one - a fullscreen kiosk app with no other widgets to interact with
+        has no business ever NOT holding focus, but Qt/the window manager
+        can still hand it elsewhere transiently (e.g. around the modal
+        quit-confirmation dialog, or a compositor-level activation blip),
+        after which keyPressEvent silently stops firing until something
+        reclaims it."""
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            self.setFocus()
 
     def keyPressEvent(self, event):
         key = event.key()
