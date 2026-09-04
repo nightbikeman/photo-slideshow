@@ -395,13 +395,78 @@ def test_enter_applies_filter_and_narrows_playlist(qapp, tmp_path):
             assert win.filter_panel.isVisible() is False
 
             assert _wait_until(lambda: win.active_filter is not None, qapp)
-            assert win.active_filter.label == "beach"
+            assert [s.label for s in win.active_filter] == ["beach"]
             assert win.current_entry.path == entries[0].path
             assert "Filtered: beach" in win.filter_badge.text()
             assert win.timer.isActive() is True  # picker closed, auto-advance resumes
 
             _press(win, Qt.Key.Key_Right)  # only one matching photo - stays on it
             assert win.current_entry.path == entries[0].path
+        finally:
+            win.close()
+
+
+def test_space_checks_multiple_entries_applied_as_union(qapp, tmp_path):
+    entries = _entries_under_pictures(tmp_path)
+    payload = {"scene": [{"label": "art", "count": 1}, {"label": "zoo", "count": 1}], "object": [], "face": []}
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch(
+             "photo_slideshow.classify.requests.get",
+             side_effect=_sequenced_classify_side_effect(
+                 payload,
+                 {"photos": [{"path": "Pictures/0.jpg", "filename": "0.jpg"}]},  # art
+                 {"photos": [{"path": "Pictures/1.jpg", "filename": "1.jpg"}]},  # zoo
+             ),
+         ):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            inference_host="192.168.1.109",
+            photo_root=tmp_path,
+        )
+        try:
+            _press(win, Qt.Key.Key_F)
+            assert _wait_until(lambda: "art" in win.filter_content.text(), qapp)
+            # options (alphabetical): [All photos, art, zoo]
+            _press(win, Qt.Key.Key_Down)  # -> art
+            _press(win, Qt.Key.Key_Space)  # check art
+            _press(win, Qt.Key.Key_Down)  # -> zoo
+            _press(win, Qt.Key.Key_Space)  # check zoo
+            assert "☑" in win.filter_content.text()
+            _press(win, Qt.Key.Key_Return)  # apply both checked entries
+
+            assert _wait_until(lambda: win.active_filter is not None, qapp)
+            assert {s.label for s in win.active_filter} == {"art", "zoo"}
+            assert win._active_filter_count == 2  # union: Pictures/0.jpg (art) + Pictures/1.jpg (zoo)
+        finally:
+            win.close()
+
+
+def test_space_on_all_photos_clears_pending_selections(qapp, tmp_path):
+    entries = _entries_under_pictures(tmp_path)
+    payload = {"scene": [{"label": "art", "count": 1}], "object": [], "face": []}
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch("photo_slideshow.classify.requests.get", return_value=_fake_classify_response(payload)):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            inference_host="192.168.1.109",
+            photo_root=tmp_path,
+        )
+        try:
+            _press(win, Qt.Key.Key_F)
+            assert _wait_until(lambda: "art" in win.filter_content.text(), qapp)
+            _press(win, Qt.Key.Key_Down)  # -> art
+            _press(win, Qt.Key.Key_Space)  # check it
+            assert win._filter_selected
+
+            _press(win, Qt.Key.Key_Up)  # -> All photos
+            _press(win, Qt.Key.Key_Space)  # clears every checked entry
+            assert win._filter_selected == set()
         finally:
             win.close()
 
@@ -547,7 +612,7 @@ def test_clearing_while_filter_still_loading_resets_badge(qapp, tmp_path):
             _press(win, Qt.Key.Key_Return)
             assert "Loading" in win.filter_badge.text()
 
-            win.apply_filter(None)  # e.g. user reopens the picker and clears while it's still loading
+            win.apply_filter([])  # e.g. user reopens the picker and clears while it's still loading
             assert win.filter_badge.isVisible() is False
 
             time.sleep(2.5)
@@ -633,8 +698,8 @@ def test_location_suggested_from_cache_and_filters_playlist_without_inference_ho
         _press(win, Qt.Key.Key_Return)
 
         assert win.active_filter is not None
-        assert win.active_filter.kind == "location"
-        assert win.active_filter.label == "Paris, France"
+        assert [s.kind for s in win.active_filter] == ["location"]
+        assert [s.label for s in win.active_filter] == ["Paris, France"]
         assert win._active_filter_count == 2
         assert win.current_entry.path in (entries[0].path, entries[1].path)
     finally:

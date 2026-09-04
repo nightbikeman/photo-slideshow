@@ -61,7 +61,7 @@ PAGE_HTML = """<!doctype html>
   <button class="wide" data-action="cast" id="castBtn">📺 Cast</button>
   <button class="wide" id="filterToggleBtn">🔎 Filter</button>
   <div id="filterPanel">
-    <input id="filterInput" list="wordList" placeholder="Type or pick a word…">
+    <input id="filterInput" list="wordList" placeholder="Word(s), comma-separated…">
     <datalist id="wordList"></datalist>
     <div class="row">
       <button id="filterApplyBtn">Apply</button>

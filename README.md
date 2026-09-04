@@ -119,10 +119,13 @@ routine settings change.
 - `f` — open a scrollable picker of suggested scene/object/face keywords
   (needs `--inference-host`; see below) and/or locations (needs GPS data,
   works regardless of `--inference-host`; see below) — `↑`/`↓`/`PgUp`/`PgDn`
-  to move, `Enter` to filter the slideshow down to just matching photos (or
-  clear back to the full library, via the pinned "All photos" entry), `f`
-  again to cancel without changing anything. A badge near the top-left
-  shows the active filter and its match count until cleared.
+  to move, `Space` to check/uncheck the highlighted entry (pick several to
+  filter down to photos matching *any* of them), `Enter` to apply whatever's
+  checked (or, with nothing checked, just the highlighted entry - so a
+  plain arrow-down-then-`Enter` still works for a single pick) or clear
+  back to the full library via the pinned "All photos" entry, `f` again to
+  cancel without changing anything. A badge near the top-left shows the
+  active filter(s) and match count until cleared.
 - `c` — cast the current photo to a Chromecast (needs `--chromecast-name`
   and the `pychromecast` package; see below)
 - `r` — rotate the current photo 90° clockwise (display only, doesn't
@@ -239,14 +242,18 @@ many photos match each) and `/photos?category=<label>` (which photos match
 one label). The `f` picker merges all three label types into one
 alphabetically-sorted list, with face labels marked (e.g. "Steve (face)"); the
 service's own bucket of *unrecognized* faces is excluded from suggestions
-since it isn't a meaningful word to filter by. Selecting one fetches every
+since it isn't a meaningful word to filter by. You can check several
+entries at once (see Controls above) - the slideshow then shows photos
+matching *any* of them, not all of them, since intersecting different
+scenes or objects would usually mean zero matches. Applying fetches every
 matching photo (paginated in the background for popular categories) and
-swaps the slideshow to just those; the match set is cached for the rest of
-the run, so re-selecting a word later is instant. The mobile remote control
-page has the same filter (a text field with suggestions, plus Apply/Clear
-buttons) so it can be driven from a phone too. As with scene/object/face
-detection, an unreachable or erroring service just shows an inline message
-rather than failing anything, and unset (the default) makes no requests.
+swaps the slideshow to just those; each word's match set is cached for the
+rest of the run, so re-selecting it later is instant. The mobile remote
+control page has the same filter (a text field with suggestions - type or
+pick several, comma-separated - plus Apply/Clear buttons) so it can be
+driven from a phone too. As with scene/object/face detection, an
+unreachable or erroring service just shows an inline message rather than
+failing anything, and unset (the default) makes no requests.
 
 The picker also suggests **locations**, merged into the same ranked list -
 this part needs no `--inference-host` at all, since it's built entirely

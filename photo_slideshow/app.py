@@ -35,6 +35,7 @@ Space / p  pause / resume
 r          rotate current photo 90° clockwise
 i          toggle photo info (EXIF + scene/face detection + QR download code)
 f          filter photos by scene/object/face keyword and/or location
+           (in the picker: Space checks/unchecks several, Enter applies them)
 c          cast current photo to Chromecast
 h          toggle this help
 Esc / q    quit (asks to confirm)
@@ -233,10 +234,12 @@ class SlideshowWindow(QWidget):
             self.inference = InferenceService(inference_host, inference_image_port, inference_scene_port)
             self.inference.resolved.connect(self._on_inference_resolved)
 
-        self.active_filter: Suggestion | None = None
+        self.active_filter: list[Suggestion] | None = None  # None = no filter; a non-empty list = union of these
         self._active_filter_count = 0
-        self._pending_filter_label: str | None = None
-        self._pending_filter_suggestion: Suggestion | None = None
+        self._pending_filter_keys: set[str] = set()  # labels of self._active_filter_request still awaiting a fetch
+        self._active_filter_request: list[Suggestion] = []
+        self._filter_match_paths: set[str] = set()  # entry.path values matched so far for the in-flight apply
+        self._filter_selected: set[tuple[str, str]] = set()  # (label, kind) pairs checked in the open picker
         self._categories_error: str | None = None
         self._filter_suggestions: list[Suggestion] = []  # merged classify categories + resolved locations
         self.classify: ClassifyService | None = None
@@ -523,6 +526,7 @@ class SlideshowWindow(QWidget):
         if self.classify is not None:
             self.classify.ensure_categories_loading()  # cheap no-op if already loaded/pending; retries after a prior failure
         self._rebuild_filter_suggestions()
+        self._filter_selected = {(s.label, s.kind) for s in (self.active_filter or [])}
         self._filter_cursor = self._initial_filter_cursor()
         self._render_filter_picker()
         self.filter_panel.show()
@@ -570,7 +574,7 @@ class SlideshowWindow(QWidget):
     def _initial_filter_cursor(self) -> int:
         options = self._current_filter_options()
         for i, opt in enumerate(options):
-            if opt is not None and self.active_filter is not None and opt.label == self.active_filter.label:
+            if opt is not None and (opt.label, opt.kind) in self._filter_selected:
                 return i
         return 0
 
@@ -579,12 +583,32 @@ class SlideshowWindow(QWidget):
         self._filter_cursor = max(0, min(self._filter_cursor + delta, len(options) - 1))
         self._render_filter_picker()
 
+    def _toggle_filter_selection(self):
+        """Space: check/uncheck the highlighted suggestion, for selecting
+        several at once (applied as their union - see apply_filter).
+        Toggling the pinned "All photos" row instead clears every
+        checkbox, since it's not itself a filterable item."""
+        opt = self._current_filter_options()[self._filter_cursor]
+        if opt is None:
+            self._filter_selected.clear()
+        else:
+            key = (opt.label, opt.kind)
+            if key in self._filter_selected:
+                self._filter_selected.discard(key)
+            else:
+                self._filter_selected.add(key)
+        self._render_filter_picker()
+
     def _render_filter_picker(self):
         options = self._current_filter_options()
         self._filter_cursor = max(0, min(self._filter_cursor, len(options) - 1))
         rows = []
         for i, opt in enumerate(options):
-            text = "All photos (clear filter)" if opt is None else f"{html.escape(opt.display)}  ({opt.count})"
+            if opt is None:
+                text = "All photos (clear selection)"
+            else:
+                checked = "☑" if (opt.label, opt.kind) in self._filter_selected else "☐"
+                text = f"{checked} {html.escape(opt.display)}  ({opt.count})"
             style = ' style="background:#3a6ea5;"' if i == self._filter_cursor else ""
             rows.append(f"<div{style}>{text}</div>")
         if len(options) == 1:  # nothing but the pinned "All photos" entry - explain why
@@ -602,64 +626,88 @@ class SlideshowWindow(QWidget):
 
     def _apply_filter_picker_selection(self):
         options = self._current_filter_options()
-        selected = options[self._filter_cursor]
+        highlighted = options[self._filter_cursor]
+        if highlighted is None:
+            # "All photos" is an action, not a checkbox - Enter here always
+            # clears, even if other entries are checked (so re-opening an
+            # active filter and arrowing up to "All photos" still works as
+            # a quick clear, without first having to uncheck everything).
+            chosen = []
+        elif self._filter_selected:
+            chosen = [s for s in self._filter_suggestions if (s.label, s.kind) in self._filter_selected]
+        else:
+            # Nothing checked - fall back to whatever's highlighted, so a plain
+            # arrow-down-then-Enter still works without needing Space first.
+            chosen = [highlighted]
+        self._filter_selected.clear()
         self._close_filter_picker()
-        self.apply_filter(selected)
+        self.apply_filter(chosen)
 
-    def apply_filter(self, suggestion: Suggestion | None):
-        if suggestion is None:
+    def apply_filter(self, suggestions: list[Suggestion]):
+        """Filters the slideshow to photos matching ANY of `suggestions`
+        (their union) - an empty list clears back to the full library.
+        Union rather than intersection: this list mixes label types (scene,
+        object, face, location), and same-type combinations like "beach" +
+        "mountain" would almost always intersect to nothing, since a photo
+        is normally classified as one scene."""
+        if not suggestions:
             self._clear_filter()
             return
-        if suggestion.kind == "location":
-            # Fully local: locations are only ever suggested once already
-            # resolved (see _rebuild_filter_suggestions), so there's no
-            # network round-trip needed to apply one - no classify service
-            # involved at all, and it works even without --inference-host.
-            matches = [
-                e for e in self.all_entries
-                if e.lat is not None and e.lon is not None and self.geocoder.cached_place(e.lat, e.lon) == suggestion.label
-            ]
-            self._finish_apply_filter(suggestion, matches)
-            return
-        if self.classify is None:
+        self._pending_filter_keys.clear()  # invalidate any previous in-flight apply
+        needs_classify = any(s.kind != "location" for s in suggestions)
+        if needs_classify and self.classify is None:
             self._flash_filter_badge("Category filter not configured (no --inference-host)")
             return
-        self._pending_filter_label = suggestion.label
-        self._pending_filter_suggestion = suggestion
-        cached = self.classify.lookup_filter(suggestion.label)
-        if cached is not None:
-            self._apply_filter_paths(suggestion, cached)
-        else:
+
+        self._active_filter_request = suggestions
+        self._filter_match_paths = set()
+        for s in suggestions:
+            if s.kind == "location":
+                # Fully local: locations are only ever suggested once already
+                # resolved (see _rebuild_filter_suggestions), so there's no
+                # network round-trip needed - no classify service involved.
+                self._filter_match_paths |= {
+                    e.path for e in self.all_entries
+                    if e.lat is not None and e.lon is not None and self.geocoder.cached_place(e.lat, e.lon) == s.label
+                }
+                continue
+            cached = self.classify.lookup_filter(s.label)
+            if cached is not None:
+                self._filter_match_paths |= {
+                    self._entries_by_relative_path[p].path for p in cached if p in self._entries_by_relative_path
+                }
+            else:
+                self._pending_filter_keys.add(s.label)
+
+        if self._pending_filter_keys:
             # Persistent, not a timed flash: popular categories can take tens of
             # seconds to paginate (e.g. ~55k matches took ~28s in practice), and a
             # fixed-duration flash would vanish long before the fetch resolves,
             # making it look broken. _on_filter_resolved/_on_filter_failed replace
-            # this text once the fetch actually completes.
-            self._show_filter_status(f"Loading “{suggestion.display}”…")
+            # this text once every pending label has resolved.
+            names = "”, “".join(s.display for s in suggestions if s.label in self._pending_filter_keys)
+            self._show_filter_status(f"Loading “{names}”…")
+        else:
+            self._finish_apply_filter(suggestions, self._filter_match_paths)
 
-    def _apply_filter_paths(self, suggestion: Suggestion, relative_paths):
-        self._pending_filter_label = None
-        self._pending_filter_suggestion = None
-        matches = [self._entries_by_relative_path[p] for p in relative_paths if p in self._entries_by_relative_path]
-        self._finish_apply_filter(suggestion, matches)
-
-    def _finish_apply_filter(self, suggestion: Suggestion, matches: list[PhotoEntry]):
+    def _finish_apply_filter(self, suggestions: list[Suggestion], matching_paths: set[str]):
+        matches = [e for e in self.all_entries if e.path in matching_paths]
+        names = "”, “".join(s.display for s in suggestions)
         if not matches:
-            self._flash_filter_badge(f"No photos found for “{suggestion.display}”")
+            self._flash_filter_badge(f"No photos found for “{names}”")
             return
-        self.active_filter = suggestion
+        self.active_filter = suggestions
         self._active_filter_count = len(matches)
         self.playlist = Playlist(matches)
         self._update_filter_badge()
         if self.remote_control is not None:
-            self.remote_control.set_state(active_filter=suggestion.display, active_filter_count=len(matches))
+            self.remote_control.set_state(active_filter=f"“{names}”", active_filter_count=len(matches))
         self.next_photo()
 
     def _clear_filter(self):
-        was_pending = self._pending_filter_label is not None
-        self._pending_filter_label = None  # invalidate any in-flight apply so it can't re-apply after a clear
-        self._pending_filter_suggestion = None
-        if self.active_filter is None:
+        was_pending = bool(self._pending_filter_keys)
+        self._pending_filter_keys.clear()  # invalidate any in-flight apply so it can't re-apply after a clear
+        if not self.active_filter:
             if was_pending:
                 self._update_filter_badge()  # clears a "Loading…" status left over from the cancelled fetch
             return
@@ -692,15 +740,19 @@ class SlideshowWindow(QWidget):
             self._render_filter_picker()
 
     def _on_filter_resolved(self, label: str, relative_paths):
-        if label != self._pending_filter_label:
-            return  # superseded by a newer selection or a clear - discard, like _on_inference_resolved's path check
-        self._apply_filter_paths(self._pending_filter_suggestion, relative_paths)
+        if label not in self._pending_filter_keys:
+            return  # superseded by a newer apply or a clear - discard, like _on_inference_resolved's path check
+        self._pending_filter_keys.discard(label)
+        self._filter_match_paths |= {
+            self._entries_by_relative_path[p].path for p in relative_paths if p in self._entries_by_relative_path
+        }
+        if not self._pending_filter_keys:
+            self._finish_apply_filter(self._active_filter_request, self._filter_match_paths)
 
     def _on_filter_failed(self, label: str, message: str):
-        if label != self._pending_filter_label:
+        if label not in self._pending_filter_keys:
             return
-        self._pending_filter_label = None
-        self._pending_filter_suggestion = None
+        self._pending_filter_keys.clear()  # abort the whole multi-select apply, not just this one label
         self._flash_filter_badge(f"Couldn't load “{label}”: {message}")
 
     def _find_suggestion(self, display: str) -> Suggestion | None:
@@ -711,17 +763,18 @@ class SlideshowWindow(QWidget):
     def _on_remote_filter_selected(self, word: str):
         word = word.strip()
         if not word:
-            self.apply_filter(None)
+            self.apply_filter([])
             return
-        self.apply_filter(self._find_suggestion(word) or Suggestion(label=word, kind="?", count=0))
+        labels = [w.strip() for w in word.split(",") if w.strip()]
+        chosen = [self._find_suggestion(w) or Suggestion(label=w, kind="?", count=0) for w in labels]
+        self.apply_filter(chosen)
 
     def _update_filter_badge(self):
-        if self.active_filter is None:
+        if not self.active_filter:
             self.filter_badge.hide()
         else:
-            self.filter_badge.setText(
-                f"Filtered: {self.active_filter.display} · {self._active_filter_count} photos  (f to change)"
-            )
+            names = ", ".join(s.display for s in self.active_filter)
+            self.filter_badge.setText(f"Filtered: {names} · {self._active_filter_count} photos  (f to change)")
             self.filter_badge.show()
         self._position_filter_badge()
 
@@ -1084,6 +1137,8 @@ class SlideshowWindow(QWidget):
             self.next_photo()
         elif key == Qt.Key.Key_Left:
             self.previous_photo()
+        elif self.filter_picker_visible and key == Qt.Key.Key_Space:
+            self._toggle_filter_selection()
         elif key in (Qt.Key.Key_Space, Qt.Key.Key_P):
             self.toggle_pause()
         elif key == Qt.Key.Key_I:
