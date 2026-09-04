@@ -12,7 +12,7 @@ from pathlib import Path
 import qrcode
 from PIL import Image, ImageOps
 from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, QRunnable, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QFontMetrics, QImage, QImageReader, QPixmap, QTransform
+from PySide6.QtGui import QImage, QImageReader, QPixmap, QTransform
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMessageBox, QScrollArea, QVBoxLayout, QWidget
 
 from .chromecast import CastSession, render_captioned_image
@@ -25,7 +25,7 @@ from .inference import InferenceResult, InferenceService
 from .remote_control import RemoteControlServer
 
 PRELOAD_CACHE_SIZE = 4
-FILTER_PAGE_STEP = 10
+FILTER_PAGE_ROWS = 15  # rows shown per page in the 'f' picker; PgUp/PgDn and paging both step by this
 
 HELP_TEXT = """Keyboard shortcuts
 
@@ -600,10 +600,23 @@ class SlideshowWindow(QWidget):
         self._render_filter_picker()
 
     def _render_filter_picker(self):
+        """Renders one page of FILTER_PAGE_ROWS entries at a time - with
+        400+ scene/object/face/location suggestions, rendering (and
+        scrolling through) the whole list as one giant block ran off the
+        screen. The visible page jumps by a full FILTER_PAGE_ROWS block
+        whenever the cursor crosses its edge, rather than scrolling
+        continuously, so Up/Down/PgUp/PgDn always land on a fully-rendered
+        page instead of a partial one."""
         options = self._current_filter_options()
         self._filter_cursor = max(0, min(self._filter_cursor, len(options) - 1))
+        page_start = (self._filter_cursor // FILTER_PAGE_ROWS) * FILTER_PAGE_ROWS
+        page_end = min(page_start + FILTER_PAGE_ROWS, len(options))
+
         rows = []
-        for i, opt in enumerate(options):
+        if page_start > 0:
+            rows.append('<div style="opacity:0.5;">▲ more above (PgUp)</div>')
+        for i in range(page_start, page_end):
+            opt = options[i]
             if opt is None:
                 text = "All photos (clear selection)"
             else:
@@ -611,18 +624,15 @@ class SlideshowWindow(QWidget):
                 text = f"{checked} {html.escape(opt.display)}  ({opt.count})"
             style = ' style="background:#3a6ea5;"' if i == self._filter_cursor else ""
             rows.append(f"<div{style}>{text}</div>")
+        if page_end < len(options):
+            rows.append('<div style="opacity:0.5;">▼ more below (PgDn)</div>')
         if len(options) == 1:  # nothing but the pinned "All photos" entry - explain why
             if self._categories_error:
                 rows.append(f'<div style="opacity:0.6;">Couldn\'t load categories: {html.escape(self._categories_error)}</div>')
             else:
                 rows.append('<div style="opacity:0.6;">Still building the suggestion list — check back shortly.</div>')
         self.filter_content.setText("".join(rows))
-        self._scroll_filter_selection_into_view()
-
-    def _scroll_filter_selection_into_view(self):
-        line_height = QFontMetrics(self.filter_content.font()).lineSpacing()
-        y = 16 + self._filter_cursor * line_height  # 16 = filter_content's own top padding
-        self.filter_panel.ensureVisible(0, y, 0, line_height)
+        self.filter_panel.verticalScrollBar().setValue(0)  # each page starts scrolled to its own top
 
     def _apply_filter_picker_selection(self):
         options = self._current_filter_options()
@@ -1156,9 +1166,9 @@ class SlideshowWindow(QWidget):
         elif self.filter_picker_visible and key == Qt.Key.Key_Down:
             self._move_filter_cursor(1)
         elif self.filter_picker_visible and key == Qt.Key.Key_PageUp:
-            self._move_filter_cursor(-FILTER_PAGE_STEP)
+            self._move_filter_cursor(-FILTER_PAGE_ROWS)
         elif self.filter_picker_visible and key == Qt.Key.Key_PageDown:
-            self._move_filter_cursor(FILTER_PAGE_STEP)
+            self._move_filter_cursor(FILTER_PAGE_ROWS)
         elif self.filter_picker_visible and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self._apply_filter_picker_selection()
 
