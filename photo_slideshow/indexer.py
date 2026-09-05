@@ -237,6 +237,37 @@ def _takeout_metadata(image_path: Path, json_title_index: dict[str, Path]) -> tu
     return taken_ts, lat, lon
 
 
+def thin_bursts(entries: list[PhotoEntry], min_gap_seconds: float) -> list[PhotoEntry]:
+    """Caps how many photos from a single rapid-fire burst or time-lapse make
+    it into the slideshow, keeping roughly one photo every `min_gap_seconds`
+    within any run of photos taken closer together than that. Without this,
+    a single GoPro time-lapse (one frame every ~1s for 90 minutes) can end
+    up as ~10% of the whole library, dominating the random shuffle even
+    though it's really just one event.
+
+    Only applied to photos with a real captured timestamp: entries whose
+    date was guessed from file mtime (`date_is_guess`) often share one fake
+    timestamp across thousands of unrelated photos (e.g. a bulk import/copy
+    that stamped them all at once), and thinning by that time would wrongly
+    drop real distinct photos instead of collapsing a genuine burst.
+    `min_gap_seconds <= 0` disables thinning entirely."""
+    if min_gap_seconds <= 0:
+        return entries
+
+    timed = sorted(
+        (e for e in entries if e.taken_ts is not None and not e.date_is_guess),
+        key=lambda e: e.taken_ts,
+    )
+    keep_ids = {id(e) for e in entries if e.date_is_guess or e.taken_ts is None}
+    last_kept_ts = None
+    for e in timed:
+        if last_kept_ts is None or e.taken_ts - last_kept_ts >= min_gap_seconds:
+            keep_ids.add(id(e))
+            last_kept_ts = e.taken_ts
+
+    return [e for e in entries if id(e) in keep_ids]
+
+
 def filter_by_min_size(entries: list[PhotoEntry], min_size: int) -> list[PhotoEntry]:
     """Drops entries smaller than `min_size` pixels on their shortest side.
     Entries with unknown dimensions are kept (better to show them than to

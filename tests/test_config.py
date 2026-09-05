@@ -10,7 +10,7 @@ from photo_slideshow.config import Settings, load_config, parse_active_hours, re
 def _args(**overrides) -> argparse.Namespace:
     base = dict(
         dir=None, interval=None, fade_ms=None, cache_dir=None,
-        rebuild_index=None, min_size=None, contact=None,
+        rebuild_index=None, min_size=None, burst_thin_seconds=None, contact=None,
         exclude=None, active_hours=None,
         inference_host=None, inference_image_port=None, inference_scene_port=None,
         inference_classify_port=None,
@@ -91,6 +91,15 @@ def test_inference_host_from_config_and_cli():
     settings = resolve_settings(_args(dir="/photos", inference_host="10.0.0.5", inference_scene_port=9000), config)
     assert settings.inference_host == "10.0.0.5"
     assert settings.inference_scene_port == 9000
+
+
+def test_burst_thin_seconds_from_config_and_cli():
+    config = {"burst_thin_seconds": 30}
+    settings = resolve_settings(_args(dir="/photos"), config)
+    assert settings.burst_thin_seconds == 30.0
+
+    settings = resolve_settings(_args(dir="/photos", burst_thin_seconds=0), config)
+    assert settings.burst_thin_seconds == 0.0
 
 
 def test_inference_classify_port_from_config_and_cli():

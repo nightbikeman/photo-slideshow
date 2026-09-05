@@ -48,6 +48,7 @@ class Settings:
     cache_dir: Path = field(default_factory=lambda: DEFAULT_CACHE_DIR)
     rebuild_index: bool = False
     min_size: int = 640
+    burst_thin_seconds: float = 5.0
     contact: str | None = None
     exclude: list[str] = field(default_factory=list)
     active_hours: tuple[time, time] | None = None
@@ -88,6 +89,7 @@ def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
         cache_dir=Path(pick("cache_dir", DEFAULT_CACHE_DIR)).expanduser(),
         rebuild_index=bool(pick("rebuild_index", False)),
         min_size=int(pick("min_size", 640)),
+        burst_thin_seconds=float(pick("burst_thin_seconds", 5.0)),
         contact=pick("contact", None),
         exclude=exclude,
         active_hours=parse_active_hours(active_hours_spec),

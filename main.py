@@ -25,7 +25,7 @@ from PySide6.QtWidgets import QApplication
 
 from photo_slideshow.app import SlideshowWindow
 from photo_slideshow.config import load_config, resolve_settings
-from photo_slideshow.indexer import build_index, filter_by_min_size
+from photo_slideshow.indexer import build_index, filter_by_min_size, thin_bursts
 
 BASE_USER_AGENT = "photo-slideshow-app/1.0 (+local personal use)"
 
@@ -43,6 +43,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         help="Skip photos smaller than this on their shortest side, in pixels (default: 640). Use 0 to disable.",
+    )
+    p.add_argument(
+        "--burst-thin-seconds",
+        type=float,
+        default=None,
+        help="Within a rapid-fire burst or time-lapse, keep roughly one photo every this many seconds so it doesn't dominate the shuffle (default: 5). Use 0 to disable.",
     )
     p.add_argument(
         "--exclude",
@@ -182,6 +188,12 @@ def main():
     if not entries:
         print(f"error: no photos at least {settings.min_size}px found under {root}", file=sys.stderr)
         sys.exit(1)
+
+    before = len(entries)
+    entries = thin_bursts(entries, settings.burst_thin_seconds)
+    thinned = before - len(entries)
+    if thinned:
+        print(f"Thinned {thinned} photo(s) from dense time-lapse/burst sequences (kept ~1 every {settings.burst_thin_seconds:g}s).")
 
     with_location = sum(1 for e in entries if e.lat is not None)
     with_video = sum(1 for e in entries if e.is_video)

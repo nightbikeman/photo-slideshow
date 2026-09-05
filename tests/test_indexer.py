@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from photo_slideshow import indexer
-from photo_slideshow.indexer import PhotoEntry, build_index, filter_by_min_size
+from photo_slideshow.indexer import PhotoEntry, build_index, filter_by_min_size, thin_bursts
 
 try:
     import cv2
@@ -88,6 +88,40 @@ def test_min_size_filtering(tmp_photo_dir, tmp_path):
     }
     assert {Path(e.path).name for e in filter_by_min_size(entries, 500)} == {"IMG_0001.jpg"}
     assert filter_by_min_size(entries, 900) == []
+
+
+def _entry(name: str, taken_ts: float, date_is_guess: bool = False) -> PhotoEntry:
+    return PhotoEntry(
+        path=name, mtime=taken_ts, size=1, taken_ts=taken_ts,
+        lat=None, lon=None, date_is_guess=date_is_guess,
+    )
+
+
+def test_thin_bursts_keeps_one_per_gap_within_a_rapid_sequence():
+    # 10 photos one second apart: a time-lapse, not a normal photo session.
+    burst = [_entry(f"burst{i}.jpg", 1000.0 + i) for i in range(10)]
+    thinned = thin_bursts(burst, min_gap_seconds=3.0)
+
+    kept_ts = sorted(e.taken_ts for e in thinned)
+    assert kept_ts == [1000.0, 1003.0, 1006.0, 1009.0]
+
+
+def test_thin_bursts_leaves_normally_spaced_photos_alone():
+    spaced = [_entry(f"photo{i}.jpg", 1000.0 + i * 60) for i in range(5)]
+    assert thin_bursts(spaced, min_gap_seconds=20.0) == spaced
+
+
+def test_thin_bursts_ignores_guessed_dates():
+    # Photos with no real EXIF/Takeout date often share one fake mtime from
+    # a bulk import - thinning by that would wrongly drop real, distinct
+    # photos instead of collapsing a genuine burst.
+    guessed = [_entry(f"import{i}.jpg", 5000.0, date_is_guess=True) for i in range(50)]
+    assert thin_bursts(guessed, min_gap_seconds=3.0) == guessed
+
+
+def test_thin_bursts_disabled_at_zero():
+    burst = [_entry(f"burst{i}.jpg", 1000.0 + i) for i in range(10)]
+    assert thin_bursts(burst, min_gap_seconds=0) == burst
 
 
 def test_exclude_patterns_prune_directories(tmp_photo_dir, tmp_path, monkeypatch):

@@ -18,6 +18,10 @@ fade_ms: 600
 # Skip photos smaller than this on their shortest side, in pixels. 0 disables.
 min_size: 640
 
+# Within a rapid-fire burst or time-lapse, keep roughly one photo every this
+# many seconds so it doesn't dominate the random shuffle. 0 disables.
+burst_thin_seconds: 5
+
 # Where the photo index + geocode cache + extracted video thumbnails live.
 # cache_dir: ~/.cache/photo-slideshow
 
