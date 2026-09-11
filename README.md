@@ -101,6 +101,8 @@ routine settings change.
 | `--inference-image-port` | `8092` | Port of image-service's `/analyze` endpoint (object + face detection) on `--inference-host` |
 | `--inference-scene-port` | `8093` | Port of scene-service's `/classify` endpoint (scene classification) on `--inference-host` |
 | `--inference-classify-port` | `8095` | Port of the category/keyword-filter service's endpoints (see below) on `--inference-host`, used by the `f` filter picker |
+| `--video-burst-seconds` | `5` | When a video's turn comes up, play this many seconds of it live (silently, from a random start offset) instead of just showing its still frame; `0` disables this, keeping videos as always-a-still |
+| `--video-burst-exclude-category` | none | Category label (scene/object/face, as classified by the service on `--inference-classify-port`) whose videos should never live-burst, only ever show their still frame. Repeatable; requires `--inference-host` |
 
 ### Controls
 
@@ -135,7 +137,8 @@ routine settings change.
 - `h` — toggle a help overlay listing all of these
 - While casting, a QR code near the top-left links to a mobile web remote
   with buttons for everything above except help — see below
-- A small "▶" badge appears on video-still entries
+- A small "▶" badge appears on video entries, whether shown as a still or
+  actually playing a live burst (see below)
 - A date shown with a trailing `*` (e.g. "March 5, 2020*") means it's a
   guess — the file's last-modified time, because neither Takeout JSON nor
   the photo's own EXIF had a real date. Unmarked dates come from one of
@@ -270,6 +273,46 @@ location suggestions start sparse and fill in gradually rather than all at
 once - deliberately, since eagerly resolving every distinct spot up front
 would both take a long time (thousands of rate-limited requests) and starve
 caption lookups for whatever photo happens to be on screen.
+
+### About video bursts
+
+By default, when a video's turn comes up in the shuffle it plays `--video-
+burst-seconds` (default `5`) seconds of it live, silently, starting from a
+random offset within the video - rather than just showing its extracted
+still frame the whole time, like it used to always do. The rest of that
+photo's normal slot (pause, `←`/`→`, the caption overlay, per-photo
+rotation) works exactly the same during a burst as for any other entry -
+pausing freezes the video in place, and navigating away cuts it short
+immediately. Set `--video-burst-seconds 0` to disable this entirely and go
+back to always showing a still, as before. There's no audio - this is the
+same "trusted, unobtrusive kiosk" design as the rest of the app, and adding
+an audio pipeline for a silent home slideshow isn't worth the complexity.
+
+There's no way to ask for "the interesting part" of a video - the
+classification services described above only know a video's overall
+scene/object/face tags (from periodically-sampled frames, see that
+project's own `video_scan.py`), not timestamps - so the random offset is
+the best available choice. What those tags *can* do is keep certain videos
+from ever bursting: with `--inference-host` set, `--video-burst-exclude-
+category` (repeatable) names a category whose videos should always stay as
+a still, e.g. `--video-burst-exclude-category unknown_face`. This is purely
+a live-playback restriction - excluded videos still show up in the shuffle,
+same as before, just never playing. It requires `--inference-host`; setting
+it without that just prints a startup warning and bursts everything,
+unfiltered.
+
+**Raspberry Pi OS note:** PySide6's bundled ffmpeg Qt Multimedia backend can
+fail to load there (its own libavformat build's SONAME doesn't match the
+system's) - Qt doesn't fall back to another backend on its own, so this
+silently leaves *no* working video backend at all rather than an error;
+videos just never burst, still showing a static frame as before. The fix,
+confirmed working (with V4L2 hardware decode) on a Raspberry Pi: set
+`QT_MEDIA_BACKEND=gstreamer` in the process environment before launch (see
+`systemd/photo-slideshow.service`'s commented-out line, or Ansible's
+`slideshow_qt_media_backend` variable below) - GStreamer is installed by
+default on Raspberry Pi OS. Don't set this on a desktop Linux box where the
+default backend already works; forcing GStreamer there can crash instead of
+helping.
 
 ## Running it automatically
 

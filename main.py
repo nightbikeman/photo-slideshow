@@ -136,6 +136,22 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Port of the category/keyword-filter service's endpoints on --inference-host, used by the 'f' filter picker (default: 8095).",
     )
+    p.add_argument(
+        "--video-burst-seconds",
+        type=float,
+        default=None,
+        help="When a video's turn comes up, play this many seconds of it live (silently) from a random start "
+        "offset instead of just showing its still frame (default: 5). Use 0 to disable, keeping today's "
+        "always-a-still behavior.",
+    )
+    p.add_argument(
+        "--video-burst-exclude-category",
+        action="append",
+        default=None,
+        help="Category label (scene/object/face, as classified by the service on --inference-classify-port) "
+        "whose videos should never live-burst, only ever show their still frame. Repeatable; adds to any "
+        "'video_burst_exclude_category' list in the config file. Requires --inference-host.",
+    )
     return p.parse_args()
 
 
@@ -201,6 +217,15 @@ def main():
 
     user_agent = BASE_USER_AGENT + (f" contact: {settings.contact}" if settings.contact else "")
 
+    video_burst_exclude_category = settings.video_burst_exclude_category
+    if video_burst_exclude_category and not settings.inference_host:
+        print(
+            "warning: --video-burst-exclude-category requires --inference-host; "
+            "video category exclusion is disabled, bursts are unfiltered.",
+            file=sys.stderr,
+        )
+        video_burst_exclude_category = []
+
     app = QApplication(sys.argv)
     window = SlideshowWindow(
         entries=entries,
@@ -221,6 +246,8 @@ def main():
         inference_image_port=settings.inference_image_port,
         inference_scene_port=settings.inference_scene_port,
         inference_classify_port=settings.inference_classify_port,
+        video_burst_seconds=settings.video_burst_seconds,
+        video_burst_exclude_category=video_burst_exclude_category,
     )
     window.show()
     sys.exit(app.exec())

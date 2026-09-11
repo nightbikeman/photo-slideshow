@@ -25,6 +25,15 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 Environment=PYTHONUNBUFFERED=1
+# On Raspberry Pi OS, video bursts (--video-burst-seconds) may need this -
+# PySide6's bundled ffmpeg Qt Multimedia backend can fail to load there
+# (SONAME mismatch against the system's own libav), silently leaving no
+# working backend at all. gstreamer (installed by default on Raspberry Pi
+# OS, and gets V4L2 hardware decode) is the fix; harmless to leave unset if
+# you don't have any video files, and don't set it on a desktop Linux box
+# where the default backend already works - forcing gstreamer there can
+# crash instead.
+#Environment=QT_MEDIA_BACKEND=gstreamer
 WorkingDirectory=%h/.local/share/photo-slideshow
 ExecStart=%h/.local/share/photo-slideshow/.venv/bin/python3 %h/.local/share/photo-slideshow/main.py
 Restart=on-failure

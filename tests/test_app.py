@@ -1168,3 +1168,113 @@ def test_video_badge_shown_only_for_video_entries(qapp, tmp_path):
             assert win.video_badge.isVisible() is False
         finally:
             win.close()
+
+
+# -- video bursts -----------------------------------------------------------
+
+def _video_entry(path="/photos/clip.mp4", duration=10.0) -> PhotoEntry:
+    return PhotoEntry(
+        path=path, mtime=0, size=0, taken_ts=1000.0, lat=None, lon=None,
+        is_video=True, display_path=path, duration_seconds=duration,
+    )
+
+
+def test_video_burst_eligible_for_normal_video(window):
+    assert window._video_burst_eligible(_video_entry()) is True
+
+
+def test_video_burst_not_eligible_without_duration(window):
+    assert window._video_burst_eligible(_video_entry(duration=None)) is False
+
+
+def test_video_burst_not_eligible_for_photo_entry(window):
+    assert window._video_burst_eligible(_entries(1)[0]) is False
+
+
+def test_video_burst_not_eligible_when_disabled(qapp, tmp_path):
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=_entries(), interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0", download_enabled=False, remote_control_enabled=False,
+            video_burst_seconds=0,
+        )
+        try:
+            assert win._video_burst_eligible(_video_entry()) is False
+        finally:
+            win.close()
+
+
+def test_video_burst_fails_closed_while_exclusions_pending(window):
+    entry = _video_entry()
+    window.classify = MagicMock()
+    window.classify.cached_video_exclusions.return_value = None  # still loading
+    window._video_exclude_categories = ["beach"]
+    window._relative_path_by_path = {entry.path: "clip.mp4"}
+    assert window._video_burst_eligible(entry) is False
+
+
+def test_video_burst_excluded_by_category(window):
+    entry = _video_entry()
+    window.classify = MagicMock()
+    window.classify.cached_video_exclusions.return_value = frozenset({"clip.mp4"})
+    window._video_exclude_categories = ["beach"]
+    window._relative_path_by_path = {entry.path: "clip.mp4"}
+    assert window._video_burst_eligible(entry) is False
+
+
+def test_video_burst_allowed_when_not_in_exclusions(window):
+    entry = _video_entry()
+    window.classify = MagicMock()
+    window.classify.cached_video_exclusions.return_value = frozenset({"other.mp4"})
+    window._video_exclude_categories = ["beach"]
+    window._relative_path_by_path = {entry.path: "clip.mp4"}
+    assert window._video_burst_eligible(entry) is True
+
+
+def test_show_entry_starts_burst_and_sets_current_interval(window):
+    window.video_player = MagicMock()
+    window._show_entry(_video_entry(duration=10.0))
+
+    window.video_player.setSource.assert_called_once()
+    window.video_player.play.assert_called_once()
+    assert window._bursting is True
+    assert window._current_interval_ms == window.video_burst_ms  # 5s default < 10s duration
+
+
+def test_show_entry_uses_full_duration_for_a_short_video(window):
+    window.video_player = MagicMock()
+    window._show_entry(_video_entry(duration=2.0))  # shorter than the default 5s burst window
+
+    assert window._current_interval_ms == 2000
+    start_arg = window.video_player.setPosition.call_args[0][0]
+    assert start_arg == 0  # no slack for a random offset when the clip is shorter than the burst window
+
+
+def test_show_entry_resets_interval_for_non_video(window):
+    window.video_player = MagicMock()
+    window._current_interval_ms = 1234
+    window._show_entry(_entries(1)[0])
+    assert window._current_interval_ms == window.interval_ms
+
+
+def test_advance_stops_in_progress_burst(window):
+    window.video_player = MagicMock()
+    window._bursting = True
+    window._advance(_entries(1)[0], animate=False)
+    window.video_player.stop.assert_called_once()
+    assert window._bursting is False
+
+
+def test_update_timer_state_pauses_and_resumes_burst(window):
+    window.video_player = MagicMock()
+    window._bursting = True
+    window._current_interval_ms = 5000
+
+    window.timer_paused = True
+    window._update_timer_state()
+    window.video_player.pause.assert_called_once()
+
+    window.timer_paused = False
+    window._update_timer_state()
+    window.video_player.play.assert_called_once()

@@ -3,9 +3,11 @@ README): a FastAPI service on the same LAN box as `--inference-host`
 (default port 8095) that has pre-classified the whole photo library by
 scene, detected object, and recognized face, and can be queried by
 category label. Powers the 'f' keyword-filter picker and the mobile
-remote's filter control. Purely optional and off unless `--inference-host`
-is set; any request failure just leaves the filter picker showing an
-error rather than crashing."""
+remote's filter control, and (via the same service's /videos endpoint)
+the set of videos excluded from random burst playback by
+`--video-burst-exclude-category`. Purely optional and off unless
+`--inference-host` is set; any request failure just leaves the filter
+picker showing an error, or bursting fail-closed, rather than crashing."""
 
 from __future__ import annotations
 
@@ -36,16 +38,22 @@ class ClassifyService(QObject):
     categories_failed = Signal(str)  # error message; nothing cached, retryable
     filter_resolved = Signal(str, object)  # label, frozenset[str] of relative paths
     filter_failed = Signal(str, str)  # label, error message; nothing cached, retryable
+    video_exclusions_loaded = Signal(object)  # frozenset[str] of relative video paths to exclude from bursting
+    video_exclusions_failed = Signal(str)  # error message; nothing cached, retryable
 
-    def __init__(self, host: str, port: int, parent=None):
+    def __init__(self, host: str, port: int, video_exclude_categories: list[str] | None = None, parent=None):
         super().__init__(parent)
         self._categories_url = f"http://{host}:{port}/categories"
         self._photos_url = f"http://{host}:{port}/photos"
+        self._videos_url = f"http://{host}:{port}/videos"
+        self._video_exclude_categories = video_exclude_categories or []
         self._categories: list[Suggestion] | None = None
         self._categories_pending = False
         self._filter_cache: dict[str, frozenset[str]] = {}
         self._filter_pending: set[str] = set()
-        self._queue: queue.Queue[tuple[str, str]] = queue.Queue()  # (kind, label) - label unused for "categories"
+        self._video_exclusions: frozenset[str] | None = None
+        self._video_exclusions_pending = False
+        self._queue: queue.Queue[tuple[str, str]] = queue.Queue()  # (kind, label) - label unused for "categories"/"video_exclusions"
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
@@ -74,6 +82,21 @@ class ClassifyService(QObject):
             self._queue.put(("filter", label))
         return None
 
+    def ensure_video_exclusions_loading(self):
+        """Kicks off a background fetch of every relative video path
+        matching any of `video_exclude_categories`, if one hasn't already
+        completed or isn't already in flight. No-op if no exclude
+        categories were configured."""
+        if not self._video_exclude_categories:
+            return
+        if self._video_exclusions is not None or self._video_exclusions_pending:
+            return
+        self._video_exclusions_pending = True
+        self._queue.put(("video_exclusions", ""))
+
+    def cached_video_exclusions(self) -> frozenset[str] | None:
+        return self._video_exclusions
+
     def stop(self):
         self._stop.set()
 
@@ -86,6 +109,8 @@ class ClassifyService(QObject):
 
             if kind == "categories":
                 self._fetch_categories()
+            elif kind == "video_exclusions":
+                self._fetch_video_exclusions()
             else:
                 self._fetch_filter(label)
 
@@ -137,3 +162,34 @@ class ClassifyService(QObject):
         self._filter_cache[label] = result
         self._filter_pending.discard(label)
         self.filter_resolved.emit(label, result)
+
+    def _fetch_video_exclusions(self):
+        """Unions matching relative video paths across every configured
+        exclude category. Any single category's request failure aborts
+        the whole batch (nothing cached, retryable) rather than caching a
+        partial/under-exclusive result."""
+        paths: set[str] = set()
+        try:
+            for label in self._video_exclude_categories:
+                offset = 0
+                while True:
+                    resp = requests.get(
+                        self._videos_url,
+                        params={"category": label, "limit": PAGE_LIMIT, "offset": offset},
+                        timeout=REQUEST_TIMEOUT,
+                    )
+                    resp.raise_for_status()
+                    batch = resp.json().get("videos", [])
+                    paths.update(v["path"] for v in batch)
+                    if len(batch) < PAGE_LIMIT:
+                        break
+                    offset += PAGE_LIMIT
+        except requests.RequestException as exc:
+            self._video_exclusions_pending = False
+            self.video_exclusions_failed.emit(str(exc))
+            return
+
+        result = frozenset(paths)
+        self._video_exclusions = result
+        self._video_exclusions_pending = False
+        self.video_exclusions_loaded.emit(result)

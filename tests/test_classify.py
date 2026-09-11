@@ -125,3 +125,60 @@ def test_filter_fetch_error_reports_without_crashing(qapp):
             assert service.lookup_filter("beach") is None  # nothing cached - retryable
         finally:
             service.stop()
+
+
+def test_video_exclusions_unions_paths_across_categories_and_pages(qapp):
+    beach_page1 = _fake_response({"videos": [{"path": f"Videos/{i}.mp4", "filename": f"{i}.mp4"} for i in range(500)]})
+    beach_page2 = _fake_response({"videos": [{"path": "Videos/500.mp4", "filename": "500.mp4"}]})
+    party_page = _fake_response({"videos": [{"path": "Videos/party.mp4", "filename": "party.mp4"}]})
+
+    with patch(
+        "photo_slideshow.classify.requests.get", side_effect=[beach_page1, beach_page2, party_page]
+    ) as mock_get:
+        service = ClassifyService("192.168.1.109", 8095, ["beach", "party"])
+        try:
+            loaded = []
+            service.video_exclusions_loaded.connect(lambda paths: loaded.append(paths))
+
+            assert service.cached_video_exclusions() is None
+            service.ensure_video_exclusions_loading()
+            assert _wait_for(lambda: loaded, qapp)
+
+            exclusions = loaded[0]
+            assert len(exclusions) == 502
+            assert "Videos/0.mp4" in exclusions
+            assert "Videos/party.mp4" in exclusions
+            assert mock_get.call_count == 3
+            assert service.cached_video_exclusions() == exclusions
+        finally:
+            service.stop()
+
+
+def test_ensure_video_exclusions_loading_noop_without_configured_categories(qapp):
+    with patch("photo_slideshow.classify.requests.get") as mock_get:
+        service = ClassifyService("192.168.1.109", 8095)  # no video_exclude_categories
+        try:
+            service.ensure_video_exclusions_loading()
+            qapp.processEvents()
+            time.sleep(0.1)
+            qapp.processEvents()
+            assert service.cached_video_exclusions() is None
+            mock_get.assert_not_called()
+        finally:
+            service.stop()
+
+
+def test_video_exclusions_fetch_error_reports_without_crashing(qapp):
+    import requests as requests_module
+
+    with patch("photo_slideshow.classify.requests.get", side_effect=requests_module.ConnectionError("refused")):
+        service = ClassifyService("192.168.1.109", 8095, ["beach"])
+        try:
+            errors = []
+            service.video_exclusions_failed.connect(lambda message: errors.append(message))
+
+            service.ensure_video_exclusions_loading()
+            assert _wait_for(lambda: errors, qapp)
+            assert service.cached_video_exclusions() is None  # nothing cached - retryable
+        finally:
+            service.stop()

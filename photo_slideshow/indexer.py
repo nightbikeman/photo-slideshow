@@ -47,6 +47,7 @@ class PhotoEntry:
     display_path: str | None = None  # for videos: the extracted still-frame thumbnail; None means use `path`
     is_video: bool = False
     date_is_guess: bool = False  # True when neither Takeout JSON nor EXIF had a date, so file mtime was used instead
+    duration_seconds: float | None = None  # videos only, best-effort
 
     @property
     def taken_dt(self) -> datetime | None:
@@ -108,6 +109,23 @@ def _extract_video_still(path: Path, thumb_dir: Path) -> tuple[int | None, int |
         return width, height, str(thumb_path)
     except Exception:
         return None, None, None
+
+
+def _video_duration(path: Path) -> float | None:
+    """Reads container metadata (fps + frame count) to compute a video's
+    duration without decoding any frames. Called unconditionally alongside
+    `_extract_video_still`, since that function's thumb-cache-hit path
+    returns without ever opening the video and so can't supply this."""
+    try:
+        cap = cv2.VideoCapture(str(path))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        cap.release()
+        if fps > 0 and frame_count > 0:
+            return frame_count / fps
+    except Exception:
+        pass
+    return None
 
 
 def _exif_metadata(path: Path) -> tuple[float | None, float | None, float | None]:
@@ -346,6 +364,7 @@ def build_index(
                 and "width" in prior
                 and "is_video" in prior
                 and "date_is_guess" in prior
+                and "duration_seconds" in prior
                 and prior["mtime"] == stat.st_mtime
                 and prior["size"] == stat.st_size
             ):
@@ -378,14 +397,17 @@ def build_index(
 
         if is_video:
             width, height, display_path = _extract_video_still(path, thumb_cache_dir)
+            duration_seconds = _video_duration(path)
         else:
             width, height = _image_dimensions(path)
             display_path = None
+            duration_seconds = None
 
         return PhotoEntry(
             path=str(path), mtime=stat.st_mtime, size=stat.st_size,
             taken_ts=taken_ts, lat=lat, lon=lon, width=width, height=height,
             display_path=display_path, is_video=is_video, date_is_guess=date_is_guess,
+            duration_seconds=duration_seconds,
         )
 
     if to_process:

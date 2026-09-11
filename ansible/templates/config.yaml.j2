@@ -17,6 +17,8 @@
   'inference_image_port': slideshow_inference_image_port,
   'inference_scene_port': slideshow_inference_scene_port,
   'inference_classify_port': slideshow_inference_classify_port,
+  'video_burst_seconds': slideshow_video_burst_seconds,
+  'video_burst_exclude_category': slideshow_video_burst_exclude_category,
 } %}
 {% if slideshow_active_hours %}{% set _ = config.update({'active_hours': slideshow_active_hours}) %}{% endif %}
 {% if slideshow_contact %}{% set _ = config.update({'contact': slideshow_contact}) %}{% endif %}

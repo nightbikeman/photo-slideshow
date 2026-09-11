@@ -11,7 +11,7 @@ from pathlib import Path
 
 import qrcode
 from PIL import Image, ImageOps
-from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPropertyAnimation, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPropertyAnimation, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import QImage, QImageReader, QPixmap, QTransform
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMessageBox, QScrollArea, QVBoxLayout, QWidget
 
@@ -180,6 +180,8 @@ class SlideshowWindow(QWidget):
         inference_image_port: int = 8092,
         inference_scene_port: int = 8093,
         inference_classify_port: int = 8095,
+        video_burst_seconds: float = 5.0,
+        video_burst_exclude_category: list[str] | None = None,
     ):
         super().__init__()
         self.setWindowTitle("Photo Slideshow")
@@ -224,6 +226,7 @@ class SlideshowWindow(QWidget):
         self.all_entries = entries
         self.photo_root = photo_root
         self._entries_by_relative_path = _build_relative_index(entries, photo_root)
+        self._relative_path_by_path = {entry.path: rel for rel, entry in self._entries_by_relative_path.items()}
         self.playlist = Playlist(entries)
         self.history: list[PhotoEntry] = []
         self.hist_pos = -1
@@ -249,14 +252,27 @@ class SlideshowWindow(QWidget):
         self._filter_suggestions: list[Suggestion] = []  # merged classify categories + resolved locations
         self.classify: ClassifyService | None = None
         if inference_host:
-            self.classify = ClassifyService(inference_host, inference_classify_port)
+            self.classify = ClassifyService(inference_host, inference_classify_port, video_burst_exclude_category)
             self.classify.categories_loaded.connect(self._on_categories_loaded)
             self.classify.categories_failed.connect(self._on_categories_failed)
             self.classify.filter_resolved.connect(self._on_filter_resolved)
             self.classify.filter_failed.connect(self._on_filter_failed)
             self.classify.ensure_categories_loading()
+            self.classify.ensure_video_exclusions_loading()
 
         self._rebuild_filter_suggestions()  # seeds remote control's word list with whatever's already cached
+
+        self.video_burst_ms = int(video_burst_seconds * 1000)
+        self.video_burst_enabled = video_burst_seconds > 0
+        self._video_exclude_categories = video_burst_exclude_category or []
+        self._current_interval_ms = interval_ms
+        self._bursting = False
+        # Lazily constructed on first actual burst (see _ensure_video_player)
+        # rather than unconditionally here - most runs of this window never
+        # play a single video, so there's no reason to spin up a Qt
+        # Multimedia backend for every instance.
+        self.video_player: QMediaPlayer | None = None
+        self.video_sink: QVideoSink | None = None
 
         self.thread_pool = QThreadPool.globalInstance()
         self._preload_signal = _PreloadSignal()
@@ -817,11 +833,18 @@ class SlideshowWindow(QWidget):
         """(Re)starts the countdown if nothing is holding it back, else
         stops it. QTimer.start() on an already-running timer just resets
         its countdown, which is exactly what manual next/prev navigation
-        wants too, so this single method covers both cases."""
+        wants too, so this single method covers both cases. Keeps an
+        in-progress video burst's playback paused/resumed in lockstep,
+        so pausing, active-hours blanking, and every overlay freeze a
+        live burst exactly like they already freeze the countdown."""
         if self._timer_should_run():
-            self.timer.start(self.interval_ms)
+            self.timer.start(self._current_interval_ms)
+            if self._bursting:
+                self.video_player.play()
         else:
             self.timer.stop()
+            if self._bursting:
+                self.video_player.pause()
 
     def _check_active_hours(self):
         if self.active_hours is None:
@@ -840,6 +863,7 @@ class SlideshowWindow(QWidget):
     # -- display ----------------------------------------------------------
 
     def _advance(self, entry: PhotoEntry, animate: bool):
+        self._stop_video_burst()
         self.current_entry = entry
         if not self.history or self.history[self.hist_pos] is not entry:
             self.history.append(entry)
@@ -901,6 +925,12 @@ class SlideshowWindow(QWidget):
         if self.casting:
             self._push_to_cast(entry)
 
+        if self._video_burst_eligible(entry):
+            self._start_video_burst(entry)
+        else:
+            self._current_interval_ms = self.interval_ms
+        self._update_timer_state()
+
     def _show_loading_placeholder(self):
         self.image_label.setText("Loading…")
         self.image_label.setStyleSheet("color: gray; font-size: 20px;")
@@ -918,6 +948,65 @@ class SlideshowWindow(QWidget):
             self.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
         )
         self.image_label.setPixmap(scaled)
+
+    # -- video bursts -------------------------------------------------------
+
+    def _video_burst_eligible(self, entry: PhotoEntry) -> bool:
+        if not self.video_burst_enabled or not entry.is_video:
+            return False
+        if not entry.duration_seconds or entry.duration_seconds < 1.0:
+            return False
+        if self._video_exclude_categories:
+            if self.classify is None:
+                return False  # shouldn't happen after main.py's guard, defensive
+            exclusions = self.classify.cached_video_exclusions()
+            if exclusions is None:
+                return False  # still loading -> fail closed
+            rel = self._relative_path_by_path.get(entry.path)
+            if rel is not None and rel in exclusions:
+                return False
+        return True
+
+    def _ensure_video_player(self):
+        """Imports Qt Multimedia and constructs the player on first actual
+        use, not at module load time - most runs of this window never play
+        a single video, so there's no reason to load a whole extra Qt
+        module (and whatever native backend it probes for) for every
+        instance."""
+        if self.video_player is None:
+            from PySide6.QtMultimedia import QMediaPlayer, QVideoSink
+
+            self.video_player = QMediaPlayer(self)
+            self.video_sink = QVideoSink(self)
+            self.video_player.setVideoSink(self.video_sink)
+            self.video_sink.videoFrameChanged.connect(self._on_video_frame)
+        return self.video_player
+
+    def _start_video_burst(self, entry: PhotoEntry):
+        self._ensure_video_player()
+        duration = entry.duration_seconds
+        window = min(self.video_burst_ms / 1000, duration)
+        start = random.uniform(0, max(0.0, duration - window))
+        self.video_player.setSource(QUrl.fromLocalFile(entry.path))
+        self.video_player.setPosition(int(start * 1000))
+        self._bursting = True
+        self._current_interval_ms = int(window * 1000)
+        # Playback itself is (re)started by the _update_timer_state() call
+        # that always immediately follows this, which is also what pauses/
+        # resumes it in lockstep with the countdown timer thereafter -
+        # calling .play() here too would just be a redundant extra call.
+
+    def _stop_video_burst(self):
+        if self._bursting:
+            self.video_player.stop()
+            self._bursting = False
+
+    def _on_video_frame(self, frame):
+        if not self._bursting or not frame.isValid():
+            return
+        image = frame.toImage()
+        if not image.isNull():
+            self._apply_pixmap(QPixmap.fromImage(image))
 
     def rotate_current(self):
         entry = getattr(self, "current_entry", None)
@@ -1203,6 +1292,8 @@ class SlideshowWindow(QWidget):
             self.download_server.stop()
         if self.cast_session is not None and self.casting:
             self.cast_session.stop()
+        if self.video_player is not None:
+            self.video_player.stop()
         if self.remote_control is not None:
             self.remote_control.stop()
         super().closeEvent(event)

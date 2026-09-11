@@ -60,6 +60,18 @@
     slideshow_inference_image_port: 8092
     slideshow_inference_scene_port: 8093
     slideshow_inference_classify_port: 8095
+    slideshow_video_burst_seconds: 5
+    slideshow_video_burst_exclude_category: []
+    # Empty means "let Qt pick its own default multimedia backend". On
+    # Raspberry Pi OS, the ffmpeg backend PySide6 ships bundled in its wheel
+    # fails to load (its own libavformat build doesn't match the system's),
+    # silently leaving no working backend at all - "gstreamer" (already
+    # installed on Raspberry Pi OS by default, and gets V4L2 hardware
+    # decode) is the fix, confirmed working via real playback on kiwi
+    # 2026-09-09. Only set this where the default is actually broken -
+    # forcing it on a desktop Linux box where the default already works can
+    # crash instead (confirmed on the dev machine this was found on).
+    slideshow_qt_media_backend: ""
     enable_service: true
 
   tasks:

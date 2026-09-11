@@ -14,6 +14,7 @@ def _args(**overrides) -> argparse.Namespace:
         exclude=None, active_hours=None,
         inference_host=None, inference_image_port=None, inference_scene_port=None,
         inference_classify_port=None,
+        video_burst_seconds=None, video_burst_exclude_category=None,
     )
     base.update(overrides)
     return argparse.Namespace(**base)

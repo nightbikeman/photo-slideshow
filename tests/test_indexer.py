@@ -176,3 +176,54 @@ def test_no_video_extension_scanned_without_cv2_or_thumb_dir(tmp_photo_dir, tmp_
     (tmp_photo_dir / "clip.mp4").write_bytes(b"not a real video")
     entries = build_index(tmp_photo_dir, tmp_path / "cache.json", rebuild=True)
     assert "clip.mp4" not in {Path(e.path).name for e in entries}
+
+
+def _write_video(path: Path, num_frames: int = 20, fps: int = 10):
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (320, 240))
+    for i in range(num_frames):
+        writer.write(np.full((240, 320, 3), (i * 10) % 255, dtype=np.uint8))
+    writer.release()
+
+
+@pytest.mark.skipif(not HAVE_CV2, reason="opencv-python-headless not installed")
+def test_video_duration_captured(tmp_photo_dir, tmp_path):
+    video_path = tmp_photo_dir / "clip.mp4"
+    _write_video(video_path, num_frames=20, fps=10)
+
+    entries = build_index(
+        tmp_photo_dir, tmp_path / "cache.json", rebuild=True, thumb_cache_dir=tmp_path / "thumbs",
+    )
+    entry = _by_name(entries, "clip.mp4")
+
+    assert entry.duration_seconds == pytest.approx(2.0, abs=0.5)
+
+
+@pytest.mark.skipif(not HAVE_CV2, reason="opencv-python-headless not installed")
+def test_video_duration_backfilled_when_missing_from_cache(tmp_photo_dir, tmp_path):
+    """A cache written before `duration_seconds` existed should be
+    reprocessed for that field alone - the thumbnail itself is still
+    reused via _extract_video_still's own on-disk cache, so this doesn't
+    force a full re-decode."""
+    video_path = tmp_photo_dir / "clip.mp4"
+    _write_video(video_path, num_frames=20, fps=10)
+
+    cache_path = tmp_path / "cache.json"
+    build_index(tmp_photo_dir, cache_path, rebuild=True, thumb_cache_dir=tmp_path / "thumbs")
+
+    old_schema = json.loads(cache_path.read_text())
+    for entry in old_schema:
+        del entry["duration_seconds"]
+    cache_path.write_text(json.dumps(old_schema))
+
+    with patch.object(indexer, "_extract_video_still", wraps=indexer._extract_video_still) as spy:
+        entries = build_index(
+            tmp_photo_dir, cache_path, rebuild=False, thumb_cache_dir=tmp_path / "thumbs",
+        )
+        entry = _by_name(entries, "clip.mp4")
+        assert entry.duration_seconds == pytest.approx(2.0, abs=0.5)
+        spy.assert_called_once()  # reprocessed once for the missing field
+        assert Path(entry.display_path).is_file()  # thumbnail cache-hit path was exercised, not a fresh decode
+
+
+def test_video_duration_missing_file_returns_none():
+    assert indexer._video_duration(Path("/no/such/video.mp4")) is None

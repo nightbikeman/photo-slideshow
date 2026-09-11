@@ -63,6 +63,8 @@ class Settings:
     inference_image_port: int = 8092
     inference_scene_port: int = 8093
     inference_classify_port: int = 8095
+    video_burst_seconds: float = 5.0
+    video_burst_exclude_category: list[str] = field(default_factory=list)
 
 
 def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
@@ -79,6 +81,9 @@ def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
         raise ValueError("no photo directory given: pass --dir or set 'dir' in the config file")
 
     exclude = list(config.get("exclude") or []) + list(args.exclude or [])
+    video_burst_exclude_category = list(config.get("video_burst_exclude_category") or []) + list(
+        args.video_burst_exclude_category or []
+    )
 
     active_hours_spec = pick("active_hours", None)
 
@@ -104,4 +109,6 @@ def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
         inference_image_port=int(pick("inference_image_port", 8092)),
         inference_scene_port=int(pick("inference_scene_port", 8093)),
         inference_classify_port=int(pick("inference_classify_port", 8095)),
+        video_burst_seconds=float(pick("video_burst_seconds", 5.0)),
+        video_burst_exclude_category=video_burst_exclude_category,
     )

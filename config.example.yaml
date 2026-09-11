@@ -83,3 +83,14 @@ exclude:
 # recognized face). Powers the 'f' key's word-filter picker and the mobile
 # remote's filter control; has no effect unless inference_host is set.
 # inference_classify_port: 8095
+
+# When a video's turn comes up in the shuffle, play this many seconds of it
+# live (silently, from a random start offset) instead of just showing its
+# still frame. 0 disables this, keeping videos as always-a-still like before.
+# video_burst_seconds: 5
+
+# Category labels (scene/object/face, as classified by the service on
+# inference_classify_port) whose videos should never live-burst, only ever
+# show their still frame. Has no effect unless inference_host is set.
+# video_burst_exclude_category:
+#   - unknown_face
