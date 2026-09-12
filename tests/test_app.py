@@ -1233,20 +1233,51 @@ def test_video_burst_allowed_when_not_in_exclusions(window):
     assert window._video_burst_eligible(entry) is True
 
 
-def test_show_entry_starts_burst_and_sets_current_interval(window):
+def test_show_entry_defers_burst_start_and_settles_after_the_debounce_window(qapp, window):
     window.video_player = MagicMock()
-    window._show_entry(_video_entry(duration=10.0))
+    entry = _video_entry(duration=10.0)
+    window.current_entry = entry
 
+    window._show_entry(entry)
+
+    # Not touched yet - burst start is debounced (see VIDEO_BURST_DEBOUNCE_MS)
+    # specifically so rapid navigation never hammers the video player.
+    window.video_player.setSource.assert_not_called()
+    assert window._bursting is False
+    assert window._current_interval_ms == window.interval_ms  # provisional
+
+    assert _wait_until(lambda: window._bursting, qapp, timeout=1.0)
     window.video_player.setSource.assert_called_once()
     window.video_player.play.assert_called_once()
-    assert window._bursting is True
     assert window._current_interval_ms == window.video_burst_ms  # 5s default < 10s duration
 
 
-def test_show_entry_uses_full_duration_for_a_short_video(window):
+def test_rapid_navigation_through_several_videos_never_touches_the_player(qapp, window):
+    """The exact scenario that locked up kiwi: holding an arrow key firing
+    _show_entry faster than the debounce window must never call
+    setSource() for any of the entries skipped past."""
     window.video_player = MagicMock()
-    window._show_entry(_video_entry(duration=2.0))  # shorter than the default 5s burst window
+    entries = [_video_entry(path=f"/videos/{i}.mp4", duration=10.0) for i in range(5)]
 
+    for entry in entries:
+        window.current_entry = entry
+        window._show_entry(entry)
+        qapp.processEvents()  # let queued events run, but not enough wall-clock time to debounce
+
+    window.video_player.setSource.assert_not_called()
+
+    # Settling on the last one for the full debounce window does start it.
+    assert _wait_until(lambda: window._bursting, qapp, timeout=1.0)
+    window.video_player.setSource.assert_called_once()
+
+
+def test_show_entry_uses_full_duration_for_a_short_video(qapp, window):
+    window.video_player = MagicMock()
+    entry = _video_entry(duration=2.0)  # shorter than the default 5s burst window
+    window.current_entry = entry
+    window._show_entry(entry)
+
+    assert _wait_until(lambda: window._bursting, qapp, timeout=1.0)
     assert window._current_interval_ms == 2000
     start_arg = window.video_player.setPosition.call_args[0][0]
     assert start_arg == 0  # no slack for a random offset when the clip is shorter than the burst window

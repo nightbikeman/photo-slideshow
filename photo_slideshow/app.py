@@ -28,6 +28,13 @@ from .remote_control import RemoteControlServer
 
 PRELOAD_CACHE_SIZE = 4
 FILTER_PAGE_ROWS = 15  # rows shown per page in the 'f' picker; PgUp/PgDn and paging both step by this
+VIDEO_BURST_DEBOUNCE_MS = 250  # only actually touch the video player once the user has settled on an entry
+# for at least this long - rapid-fire navigation (e.g. holding an arrow key) must never call
+# QMediaPlayer.setSource() faster than this. Observed on kiwi: hammering right-arrow through a run of
+# video entries fired setSource() far faster than the Pi's hardware H.264 decoder could actually tear
+# down and reinitialize per call (visible as a climbing v4l2h264dec<N> instance count and eventual
+# "Could not change state... to PAUSED ASYNC" pipeline failures in the log), which correlated with
+# mmc0 kernel errors and the whole machine - not just the app - locking up.
 
 HELP_TEXT = """Keyboard shortcuts
 
@@ -1086,9 +1093,17 @@ class SlideshowWindow(QWidget):
             self._push_to_cast(entry)
 
         if self._video_burst_eligible(entry):
-            self._start_video_burst(entry)
-        else:
-            self._current_interval_ms = self.interval_ms
+            # Debounced (see VIDEO_BURST_DEBOUNCE_MS) - don't touch the video
+            # player yet. self.interval_ms applies provisionally until (and
+            # unless) _maybe_start_video_burst actually starts a burst.
+            QTimer.singleShot(VIDEO_BURST_DEBOUNCE_MS, lambda e=entry: self._maybe_start_video_burst(e))
+        self._current_interval_ms = self.interval_ms
+        self._update_timer_state()
+
+    def _maybe_start_video_burst(self, entry: PhotoEntry):
+        if self.current_entry is not entry:
+            return  # navigated away before settling here - never touched the video player at all
+        self._start_video_burst(entry)
         self._update_timer_state()
 
     def _show_loading_placeholder(self):
