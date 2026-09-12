@@ -12,7 +12,7 @@ from pathlib import Path
 import qrcode
 from PIL import Image, ImageOps
 from PySide6.QtCore import (
-    QEasingCurve, QEvent, QObject, QPoint, QPropertyAnimation, QRectF, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal,
+    QEasingCurve, QEvent, QObject, QPropertyAnimation, QRectF, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMessageBox, QScrollArea, QVBoxLayout, QWidget
@@ -152,6 +152,26 @@ def _rotate_point(x: float, y: float, w: float, h: float, rotation: int) -> tupl
     return x, y
 
 
+def _clamp_label_position(
+    label_w: float, label_h: float, box_x1: float, box_y1: float, container_w: float, container_h: float
+) -> tuple[float, float]:
+    """Returns the (left, top) position for a face label of size label_w x
+    label_h normally sitting just above a box's top-left corner
+    (box_x1, box_y1), clamped to stay fully inside a container_w x
+    container_h area - a box near the top edge would otherwise push the
+    label above y=0 (clipped and invisible), and one near the right edge
+    would push it past the right edge."""
+    left = box_x1
+    top = box_y1 - label_h
+    if top < 0:
+        top = box_y1  # no room above the box - drop it just inside instead
+    if left + label_w > container_w:
+        left = container_w - label_w
+    if left < 0:
+        left = 0
+    return left, top
+
+
 class _FaceOverlay(QWidget):
     """Transparent overlay drawn over the currently-displayed photo,
     showing each face image-service's live `/analyze` endpoint detected
@@ -193,8 +213,11 @@ class _FaceOverlay(QWidget):
             painter.setPen(QPen(pen_color, 2))
             painter.drawRect(QRectF(rx1, ry1, rx2 - rx1, ry2 - ry1))
             text = f"{name or 'Unknown'} {face.get('confidence', 0) * 100:.0f}%"
-            text_rect = painter.fontMetrics().boundingRect(text).adjusted(-4, -2, 4, 2)
-            text_rect.moveBottomLeft(QPoint(int(rx1), int(ry1)))
+            label_size = painter.fontMetrics().boundingRect(text).adjusted(-4, -2, 4, 2).size()
+            left, top = _clamp_label_position(
+                label_size.width(), label_size.height(), rx1, ry1, self.width(), self.height()
+            )
+            text_rect = QRectF(left, top, label_size.width(), label_size.height())
             painter.fillRect(text_rect, QColor(0, 0, 0, 180))
             painter.setPen(Qt.GlobalColor.white)
             painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, text)
@@ -564,22 +587,25 @@ class SlideshowWindow(QWidget):
     def _update_face_overlay(self, entry: PhotoEntry):
         if entry.is_video:
             self.face_overlay.set_faces([], 0, 0, 0)
-            self._flash_face_status("Face positions aren't available for videos")
+            self._show_face_status("Faces: not available for videos")
             return
         result = self.inference.lookup(entry)
         if result is None:
             self.face_overlay.set_faces([], 0, 0, 0)
-            self._show_face_status("Loading faces…")
+            self._show_face_status("Faces: loading…")
         elif result.error and not result.faces:
             self.face_overlay.set_faces([], 0, 0, 0)
-            self._flash_face_status(f"Face lookup failed: {result.error}")
+            self._show_face_status(f"Faces: unavailable ({result.error})")
         else:
             self._render_faces(entry, result.faces)
 
     def _render_faces(self, entry: PhotoEntry, faces: list[dict]):
-        self.face_status_badge.hide()
         rotation = (_EXIF_ORIENTATION_ROTATION.get(entry.exif_orientation, 0) + self.rotation_by_path.get(entry.path, 0)) % 360
         self.face_overlay.set_faces(faces, entry.width or 0, entry.height or 0, rotation)
+        # Kept visible the whole time 'v' mode is on (not just while loading/
+        # erroring) - boxes alone aren't a reliable "is this even on?" signal
+        # since a photo with zero detected faces would otherwise show nothing at all.
+        self._show_face_status(f"Faces: {len(faces)} found" if faces else "Faces: none found")
 
     def _show_face_status(self, text: str):
         self.face_status_badge.setText(text)

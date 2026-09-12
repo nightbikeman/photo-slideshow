@@ -10,7 +10,7 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent, QPixmap
 
 from photo_slideshow import app as app_mod
-from photo_slideshow.app import Playlist, SlideshowWindow, _rotate_point, load_pixmap
+from photo_slideshow.app import Playlist, SlideshowWindow, _clamp_label_position, _rotate_point, load_pixmap
 from photo_slideshow.classify import Suggestion
 from photo_slideshow.indexer import PhotoEntry
 from photo_slideshow.inference import InferenceResult
@@ -1308,6 +1308,29 @@ def test_rotate_point_270():
     assert _rotate_point(0, 0, 100, 50, 270) == (0, 100)
 
 
+def test_clamp_label_position_fits_above_box_when_there_is_room():
+    left, top = _clamp_label_position(label_w=60, label_h=20, box_x1=100, box_y1=100, container_w=500, container_h=500)
+    assert (left, top) == (100, 80)  # directly above the box, unclamped
+
+
+def test_clamp_label_position_flips_below_top_edge_when_box_is_near_the_top():
+    # box_y1=5 leaves no room for a 20px-tall label above it (top would be -15)
+    left, top = _clamp_label_position(label_w=60, label_h=20, box_x1=100, box_y1=5, container_w=500, container_h=500)
+    assert top == 5  # dropped to sit just inside the box's top edge instead
+    assert top >= 0
+
+
+def test_clamp_label_position_shifts_left_when_box_is_near_the_right_edge():
+    left, top = _clamp_label_position(label_w=60, label_h=20, box_x1=480, box_y1=100, container_w=500, container_h=500)
+    assert left == 440  # 500 - 60, flush with the right edge, not clipped
+    assert left + 60 <= 500
+
+
+def test_clamp_label_position_never_goes_negative_on_the_left():
+    left, top = _clamp_label_position(label_w=600, label_h=20, box_x1=0, box_y1=100, container_w=500, container_h=500)
+    assert left == 0  # wider than the whole container - clamp to the edge, not negative
+
+
 def test_v_key_without_inference_host_flashes_not_configured(window):
     assert window.inference is None
     _press(window, Qt.Key.Key_V)
@@ -1335,12 +1358,29 @@ def test_v_key_shows_face_boxes_once_resolved(qapp, tmp_path):
 
             assert _wait_until(lambda: win.face_overlay._faces, qapp)
             assert win.face_overlay._faces == FACES
+            # The status badge must stay visible once boxes are showing too,
+            # not just while loading - otherwise there's no on-screen sign
+            # the feature is even active once results are in.
+            assert win.face_status_badge.isVisible() is True
+            assert "2 found" in win.face_status_badge.text()
 
             _press(win, Qt.Key.Key_V)
             assert win.face_overlay.isVisible() is False
+            assert win.face_status_badge.isVisible() is False
             assert win.timer.isActive() is True
         finally:
             win.close()
+
+
+def test_face_status_badge_shows_none_found_when_no_faces_detected(window):
+    window.inference = MagicMock()
+    window.inference.lookup.return_value = InferenceResult(faces=[])
+    entry = _entries(1)[0]
+
+    window._render_faces(entry, [])
+
+    assert window.face_status_badge.isVisible() is True
+    assert "none found" in window.face_status_badge.text()
 
 
 def test_face_overlay_skips_video_entries(window):
