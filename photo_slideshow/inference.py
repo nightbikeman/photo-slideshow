@@ -4,7 +4,13 @@ inference services this project's README documents (image-service's
 `http://<inference-host>:8094/` for a combined API playground/docs page).
 Purely optional and off unless `--inference-host` is set: any request
 failure (host unreachable, timeout, service down) just leaves the EXIF
-overlay's section showing "unavailable" rather than erroring."""
+overlay's section showing "unavailable" rather than erroring.
+
+`/analyze`'s detected faces (and objects) include a pixel `box`, rescaled
+here back to the *uploaded* image's own dimensions - also powers the 'v'
+face-highlight overlay in app.py, which additionally corrects for EXIF
+orientation using the indexed PhotoEntry (see indexer.py's
+`exif_orientation`), since this module's own re-encode never applies it."""
 
 from __future__ import annotations
 
@@ -39,24 +45,34 @@ class InferenceResult:
         self.error = error
 
 
-def _encode_for_upload(path: str) -> bytes:
+def _encode_for_upload(path: str) -> tuple[bytes, float]:
     """Re-encodes the image as a downscaled JPEG - the services' own test
     page uploads File objects straight from a browser, but originals here
     may be HEIC or larger than the 8MB request cap PIL/Qt already had to
     handle for local display anyway. Retries once: intermittent single-shot
     HEIC decode failures have been observed under real usage (see
-    app.py's load_pixmap) that succeeded on a bare retry."""
+    app.py's load_pixmap) that succeeded on a bare retry.
+
+    Also returns the factor to multiply any box coordinate the services
+    return by to get back to this *uploaded* image's own pixel space
+    (1.0 if no downscaling happened) - note this is deliberately not the
+    original file's raw dimensions, since `Image.open` here (unlike
+    app.py's `load_pixmap`) never applies EXIF auto-orientation; callers
+    that need raw-file-space coordinates must separately correct for
+    orientation using the indexed PhotoEntry.exif_orientation."""
     last_exc: Exception | None = None
     for _ in range(2):
         try:
             with Image.open(path) as img:
                 img = img.convert("RGB")
+                scale = 1.0
                 if max(img.size) > MAX_DIMENSION:
-                    scale = MAX_DIMENSION / max(img.size)
-                    img = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))))
+                    resize_factor = MAX_DIMENSION / max(img.size)
+                    img = img.resize((max(1, round(img.width * resize_factor)), max(1, round(img.height * resize_factor))))
+                    scale = 1.0 / resize_factor
                 buf = io.BytesIO()
                 img.save(buf, format="JPEG", quality=JPEG_QUALITY)
-                return buf.getvalue()
+                return buf.getvalue(), scale
         except Exception as exc:
             last_exc = exc
     raise last_exc
@@ -104,7 +120,7 @@ class InferenceService(QObject):
 
     def _analyze(self, display_source: str) -> InferenceResult:
         try:
-            image_bytes = _encode_for_upload(display_source)
+            image_bytes, box_scale = _encode_for_upload(display_source)
         except Exception as exc:
             return InferenceResult(error=f"couldn't read image: {exc}")
 
@@ -136,5 +152,11 @@ class InferenceService(QObject):
             faces = data.get("faces", [])
         except requests.RequestException as exc:
             errors.append(f"object/face detector: {exc}")
+
+        if box_scale != 1.0:
+            for item in objects + faces:
+                box = item.get("box")
+                if box:
+                    item["box"] = [v * box_scale for v in box]
 
         return InferenceResult(scenes=scenes, objects=objects, faces=faces, error="; ".join(errors) or None)

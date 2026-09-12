@@ -11,8 +11,10 @@ from pathlib import Path
 
 import qrcode
 from PIL import Image, ImageOps
-from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPropertyAnimation, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal
-from PySide6.QtGui import QImage, QImageReader, QPixmap, QTransform
+from PySide6.QtCore import (
+    QEasingCurve, QEvent, QObject, QPoint, QPropertyAnimation, QRectF, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal,
+)
+from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMessageBox, QScrollArea, QVBoxLayout, QWidget
 
 from .chromecast import CastSession, render_captioned_image
@@ -36,6 +38,7 @@ r          rotate current photo 90° clockwise
 i          toggle photo info (EXIF + scene/face detection + QR download code)
 f          filter photos by scene/object/face keyword and/or location
            (in the picker: Space checks/unchecks several, Enter applies them)
+v          highlight and label faces on the current photo (needs --inference-host)
 c          cast current photo to Chromecast
 h          toggle this help
 Esc / q    quit (asks to confirm)
@@ -123,6 +126,78 @@ class _PreloadTask(QRunnable):
 
     def run(self):
         self._signal.done.emit(self._path, load_pixmap(self._path))
+
+
+# Maps a raw EXIF orientation tag to the clockwise rotation (in the same
+# 0/90/180/270 vocabulary as the manual r-key rotation) needed to correct
+# it - i.e. what `load_pixmap`'s QImageReader.setAutoTransform(True)
+# already does for on-screen display, but inference.py's face/object
+# detection boxes never get (see its module docstring), so the face
+# overlay must apply it itself. Orientations 2/4/5/7 (mirrored) aren't
+# representable as a pure rotation and are treated as "no correction" -
+# rare in practice (camera/phone photos essentially never produce them).
+_EXIF_ORIENTATION_ROTATION = {1: 0, 3: 180, 6: 90, 8: 270}
+
+
+def _rotate_point(x: float, y: float, w: float, h: float, rotation: int) -> tuple[float, float]:
+    """Maps (x, y) in a pre-rotation w x h image into the post-rotation
+    image's coordinate space - matches _apply_pixmap's
+    QTransform().rotate(rotation), which is applied before scaling."""
+    if rotation == 90:
+        return h - y, x
+    if rotation == 180:
+        return w - x, h - y
+    if rotation == 270:
+        return y, w - x
+    return x, y
+
+
+class _FaceOverlay(QWidget):
+    """Transparent overlay drawn over the currently-displayed photo,
+    showing each face image-service's live `/analyze` endpoint detected
+    (see inference.py) as a box + name. Geometry is kept in sync with the
+    actual (scaled, letterboxed, rotated) displayed image rect by the
+    owning window - see SlideshowWindow._position_face_overlay()."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._faces: list[dict] = []
+        self._orig_size = (0, 0)
+        self._rotation = 0
+
+    def set_faces(self, faces: list[dict], orig_width: int, orig_height: int, rotation: int):
+        self._faces = faces
+        self._orig_size = (orig_width, orig_height)
+        self._rotation = rotation
+        self.update()
+
+    def paintEvent(self, event):
+        w, h = self._orig_size
+        if not w or not h or not self.width() or not self.height():
+            return
+        rw, rh = (h, w) if self._rotation in (90, 270) else (w, h)
+        scale_x = self.width() / rw
+        scale_y = self.height() / rh
+        painter = QPainter(self)
+        for face in self._faces:
+            box = face.get("box")
+            if not box:
+                continue
+            x1, y1 = _rotate_point(box[0], box[1], w, h, self._rotation)
+            x2, y2 = _rotate_point(box[2], box[3], w, h, self._rotation)
+            rx1, rx2 = sorted((x1 * scale_x, x2 * scale_x))
+            ry1, ry2 = sorted((y1 * scale_y, y2 * scale_y))
+            name = face.get("name")
+            pen_color = Qt.GlobalColor.yellow if name else Qt.GlobalColor.gray
+            painter.setPen(QPen(pen_color, 2))
+            painter.drawRect(QRectF(rx1, ry1, rx2 - rx1, ry2 - ry1))
+            text = f"{name or 'Unknown'} {face.get('confidence', 0) * 100:.0f}%"
+            text_rect = painter.fontMetrics().boundingRect(text).adjusted(-4, -2, 4, 2)
+            text_rect.moveBottomLeft(QPoint(int(rx1), int(ry1)))
+            painter.fillRect(text_rect, QColor(0, 0, 0, 180))
+            painter.setPen(Qt.GlobalColor.white)
+            painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, text)
 
 
 class Playlist:
@@ -260,6 +335,8 @@ class SlideshowWindow(QWidget):
             self.classify.ensure_categories_loading()
             self.classify.ensure_video_exclusions_loading()
 
+        self.face_overlay_visible = False
+
         self._rebuild_filter_suggestions()  # seeds remote control's word list with whatever's already cached
 
         self.video_burst_ms = int(video_burst_seconds * 1000)
@@ -306,6 +383,16 @@ class SlideshowWindow(QWidget):
             "padding: 6px 10px; font-size: 16px; font-weight: bold; border-radius: 6px;"
         )
         self.video_badge.hide()
+
+        self.face_overlay = _FaceOverlay(self)
+        self.face_overlay.hide()
+
+        self.face_status_badge = QLabel(self)
+        self.face_status_badge.setStyleSheet(
+            "color: white; background-color: rgba(0, 0, 0, 160); "
+            "padding: 10px 18px; font-size: 14px; font-weight: bold; border-radius: 6px;"
+        )
+        self.face_status_badge.hide()
 
         self.cast_badge = QLabel(self)
         self.cast_badge.setStyleSheet(
@@ -458,6 +545,51 @@ class SlideshowWindow(QWidget):
         else:
             self.exif_panel.hide()
         self._update_timer_state()
+
+    def toggle_faces(self):
+        if self.inference is None:
+            self._flash_face_status("Face highlighting not configured (no --inference-host)")
+            return
+        self.face_overlay_visible = not self.face_overlay_visible
+        if self.face_overlay_visible:
+            self.face_overlay.show()
+            entry = getattr(self, "current_entry", None)
+            if entry is not None:
+                self._update_face_overlay(entry)
+        else:
+            self.face_overlay.hide()
+            self.face_status_badge.hide()
+        self._update_timer_state()
+
+    def _update_face_overlay(self, entry: PhotoEntry):
+        if entry.is_video:
+            self.face_overlay.set_faces([], 0, 0, 0)
+            self._flash_face_status("Face positions aren't available for videos")
+            return
+        result = self.inference.lookup(entry)
+        if result is None:
+            self.face_overlay.set_faces([], 0, 0, 0)
+            self._show_face_status("Loading faces…")
+        elif result.error and not result.faces:
+            self.face_overlay.set_faces([], 0, 0, 0)
+            self._flash_face_status(f"Face lookup failed: {result.error}")
+        else:
+            self._render_faces(entry, result.faces)
+
+    def _render_faces(self, entry: PhotoEntry, faces: list[dict]):
+        self.face_status_badge.hide()
+        rotation = (_EXIF_ORIENTATION_ROTATION.get(entry.exif_orientation, 0) + self.rotation_by_path.get(entry.path, 0)) % 360
+        self.face_overlay.set_faces(faces, entry.width or 0, entry.height or 0, rotation)
+
+    def _show_face_status(self, text: str):
+        self.face_status_badge.setText(text)
+        self.face_status_badge.adjustSize()
+        self._position_face_status()
+        self.face_status_badge.show()
+
+    def _flash_face_status(self, text: str):
+        self._show_face_status(text)
+        QTimer.singleShot(3000, self.face_status_badge.hide)
 
     def toggle_cast(self):
         if self.cast_session is None:
@@ -826,7 +958,7 @@ class SlideshowWindow(QWidget):
     def _timer_should_run(self) -> bool:
         return (
             not self.timer_paused and not self.blanked and not self.exif_visible and not self.help_visible
-            and not self.filter_picker_visible
+            and not self.filter_picker_visible and not self.face_overlay_visible
         )
 
     def _update_timer_state(self):
@@ -922,6 +1054,8 @@ class SlideshowWindow(QWidget):
             self._position_video_badge()
         if self.exif_visible:
             self._update_exif_panel()
+        if self.face_overlay_visible:
+            self._update_face_overlay(entry)
         if self.casting:
             self._push_to_cast(entry)
 
@@ -948,6 +1082,7 @@ class SlideshowWindow(QWidget):
             self.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
         )
         self.image_label.setPixmap(scaled)
+        self._position_face_overlay()
 
     # -- video bursts -------------------------------------------------------
 
@@ -1014,6 +1149,10 @@ class SlideshowWindow(QWidget):
             return
         self.rotation_by_path[entry.path] = (self.rotation_by_path.get(entry.path, 0) + 90) % 360
         self._apply_pixmap(self._pixmap_cache.get(_display_path(entry)))
+        if self.face_overlay_visible and not entry.is_video and self.inference is not None:
+            result = self.inference.lookup(entry)
+            if result is not None:
+                self._render_faces(entry, result.faces)
         if self.casting:
             self._push_to_cast(entry)
 
@@ -1100,8 +1239,12 @@ class SlideshowWindow(QWidget):
 
     def _on_inference_resolved(self, path: str, result: InferenceResult):
         entry = getattr(self, "current_entry", None)
-        if self.exif_visible and entry is not None and entry.path == path:
+        if entry is None or entry.path != path:
+            return  # superseded by navigation - the new entry's own lookup() call already kicked off its own fetch
+        if self.exif_visible:
             self._update_exif_panel()
+        if self.face_overlay_visible:
+            self._update_face_overlay(entry)
 
     def _update_download_qr(self, entry: PhotoEntry):
         if self.download_server is None:
@@ -1153,6 +1296,7 @@ class SlideshowWindow(QWidget):
         self._position_caption()
         self._position_pause_indicator()
         self._position_video_badge()
+        self._position_face_status()
         self._position_exif_panel()
         self._position_filter_panel()
         self._position_cast_badge()
@@ -1209,6 +1353,23 @@ class SlideshowWindow(QWidget):
             self.height() - self.video_badge.height() - margin,
         )
         self.video_badge.raise_()
+
+    def _position_face_overlay(self):
+        pixmap = self.image_label.pixmap()
+        if pixmap is None or pixmap.isNull():
+            self.face_overlay.setGeometry(self.image_label.geometry())
+            return
+        label_rect = self.image_label.geometry()
+        pw, ph = pixmap.width(), pixmap.height()
+        x = label_rect.x() + (label_rect.width() - pw) // 2
+        y = label_rect.y() + (label_rect.height() - ph) // 2
+        self.face_overlay.setGeometry(x, y, pw, ph)
+        self.face_overlay.raise_()
+
+    def _position_face_status(self):
+        margin = 24
+        self.face_status_badge.move(margin, margin)
+        self.face_status_badge.raise_()
 
     def _position_exif_panel(self):
         margin = 40
@@ -1271,6 +1432,8 @@ class SlideshowWindow(QWidget):
             self.toggle_help()
         elif key == Qt.Key.Key_F:
             self.toggle_filter_picker()
+        elif key == Qt.Key.Key_V:
+            self.toggle_faces()
         elif self.filter_picker_visible and key == Qt.Key.Key_Up:
             self._move_filter_cursor(-1)
         elif self.filter_picker_visible and key == Qt.Key.Key_Down:

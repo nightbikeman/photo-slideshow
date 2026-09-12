@@ -7,12 +7,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 from PIL import Image
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtGui import QKeyEvent, QPixmap
 
 from photo_slideshow import app as app_mod
-from photo_slideshow.app import Playlist, SlideshowWindow, load_pixmap
+from photo_slideshow.app import Playlist, SlideshowWindow, _rotate_point, load_pixmap
 from photo_slideshow.classify import Suggestion
 from photo_slideshow.indexer import PhotoEntry
+from photo_slideshow.inference import InferenceResult
 
 
 def _entries(n=5) -> list[PhotoEntry]:
@@ -1278,3 +1279,111 @@ def test_update_timer_state_pauses_and_resumes_burst(window):
     window.timer_paused = False
     window._update_timer_state()
     window.video_player.play.assert_called_once()
+
+
+# -- face highlighting ('v' key) --------------------------------------------
+
+FACES = [
+    {"name": "Steve", "confidence": 0.91, "box": [10, 20, 110, 140]},
+    {"name": None, "confidence": 0.6, "box": [200, 30, 260, 100]},
+]
+
+
+def test_rotate_point_identity():
+    assert _rotate_point(5, 7, 100, 50, 0) == (5, 7)
+
+
+def test_rotate_point_90():
+    # top-left corner of a 100x50 image moves to the top-right of the
+    # rotated 50x100 image under a 90 clockwise turn
+    assert _rotate_point(0, 0, 100, 50, 90) == (50, 0)
+
+
+def test_rotate_point_180():
+    assert _rotate_point(0, 0, 100, 50, 180) == (100, 50)
+
+
+def test_rotate_point_270():
+    # top-left corner moves to the bottom-left under a 90 counter-clockwise turn
+    assert _rotate_point(0, 0, 100, 50, 270) == (0, 100)
+
+
+def test_v_key_without_inference_host_flashes_not_configured(window):
+    assert window.inference is None
+    _press(window, Qt.Key.Key_V)
+    assert window.face_overlay.isVisible() is False
+    assert "not configured" in window.face_status_badge.text()
+
+
+def test_v_key_shows_face_boxes_once_resolved(qapp, tmp_path):
+    entries = _entries_with_real_images(tmp_path, n=1)
+    responses = _fake_inference_responses(faces=FACES)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch("photo_slideshow.inference.requests.post", side_effect=responses):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            inference_host="192.168.1.109",
+        )
+        try:
+            win._advance(entries[0], animate=False)
+            _press(win, Qt.Key.Key_V)
+            assert win.face_overlay.isVisible() is True
+            assert win.timer.isActive() is False
+
+            assert _wait_until(lambda: win.face_overlay._faces, qapp)
+            assert win.face_overlay._faces == FACES
+
+            _press(win, Qt.Key.Key_V)
+            assert win.face_overlay.isVisible() is False
+            assert win.timer.isActive() is True
+        finally:
+            win.close()
+
+
+def test_face_overlay_skips_video_entries(window):
+    window.inference = MagicMock()
+    entry = _video_entry()
+    window._update_face_overlay(entry)
+    window.inference.lookup.assert_not_called()
+    assert window.face_overlay._faces == []
+    assert "videos" in window.face_status_badge.text()
+
+
+def test_inference_resolved_refreshes_face_overlay_for_current_entry_only(window):
+    window.inference = MagicMock()
+    window.face_overlay_visible = True
+    entry = _entries(1)[0]
+    window.current_entry = entry
+    window.inference.lookup.return_value = InferenceResult(faces=FACES)
+
+    window._on_inference_resolved("/photos/other.jpg", InferenceResult(faces=FACES))  # a different photo - ignored
+    assert window.face_overlay._faces == []
+
+    window._on_inference_resolved(entry.path, InferenceResult(faces=FACES))
+    assert window.face_overlay._faces == FACES
+
+
+def test_render_faces_composes_exif_and_manual_rotation(window):
+    entry = _entries(1)[0]
+    entry.exif_orientation = 6  # needs a 90-degree correction
+    window.rotation_by_path[entry.path] = 180  # plus a manual 180-degree rotation
+
+    window._render_faces(entry, FACES)
+
+    assert window.face_overlay._rotation == 270  # 90 + 180, wrapped mod 360
+
+
+def test_position_face_overlay_centers_on_letterboxed_pixmap(window):
+    window.resize(400, 300)
+    window.image_label.setGeometry(window.rect())
+    window.image_label.setPixmap(QPixmap(200, 100))
+
+    window._position_face_overlay()
+
+    geo = window.face_overlay.geometry()
+    assert (geo.width(), geo.height()) == (200, 100)
+    assert geo.x() == (400 - 200) // 2
+    assert geo.y() == (300 - 100) // 2

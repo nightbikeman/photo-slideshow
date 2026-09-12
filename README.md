@@ -129,6 +129,10 @@ routine settings change.
   back to the full library via the pinned "All photos" entry, `f` again to
   cancel without changing anything. A badge near the top-left shows the
   active filter(s) and match count until cleared.
+- `v` — highlight every face on the current photo with a box and its name
+  (or "Unknown"), using the same live detection as the `i` overlay's
+  `Faces:` line (needs `--inference-host`; see below) — not available for
+  video entries. `v` again to hide.
 - `c` — cast the current photo to a Chromecast (needs `--chromecast-name`
   and the `pychromecast` package; see below)
 - `r` — rotate the current photo 90° clockwise (display only, doesn't
@@ -234,6 +238,21 @@ too. If the service is unreachable or errors, the line just reads
 "unavailable" instead of anything failing — this is a nice-to-have, not
 load-bearing. Unset (the default), nothing here ever makes a network
 request.
+
+### About face highlighting
+
+The `v` key draws what the `i` overlay's `Faces:` line already tells you as
+boxes directly on the photo instead — same live per-photo request to
+image-service's `/analyze` (see "About scene/object/face detection" above),
+same cache, just a different way of showing the same detection. Recognized
+faces get a yellow box and their name; unrecognized ones get a gray box
+labeled "Unknown"; both show confidence. Boxes correctly track the photo's
+own manual rotation (`r`), EXIF orientation, and stay aligned on window
+resize. Only works for photos — video entries flash a message and show
+nothing (image-service was never designed to analyze a moving subject).
+Off entirely (flashes "not configured") without `--inference-host` set,
+same as the `i` overlay's detection section; any request failure shows a
+brief error message rather than crashing.
 
 ### About the keyword filter
 

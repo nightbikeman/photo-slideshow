@@ -77,6 +77,39 @@ def test_lookup_hit_returns_synchronously_without_network(tmp_path, qapp):
             service.stop()
 
 
+def test_face_and_object_boxes_rescaled_when_image_is_downscaled(tmp_path, qapp):
+    """A photo larger than MAX_DIMENSION gets downscaled before upload
+    (inference.py:_encode_for_upload), so any box the service returns is in
+    the *downscaled* image's pixel space - it must be rescaled back to the
+    original file's dimensions before app.py's face overlay can use it."""
+    path = tmp_path / "big.jpg"
+    Image.new("RGB", (3200, 1600), color=(1, 2, 3)).save(path)  # 2x MAX_DIMENSION
+    entry = PhotoEntry(path=str(path), mtime=0, size=0, taken_ts=1000.0, lat=None, lon=None)
+
+    scene_resp = _fake_response({"scenes": []})
+    analyze_resp = _fake_response({
+        "objects": [{"label": "dog", "confidence": 0.9, "box": [10, 20, 30, 40]}],
+        "faces": [{"name": "Steve", "confidence": 0.95, "box": [50, 60, 70, 80]}],
+    })
+
+    with patch("photo_slideshow.inference.requests.post", side_effect=[scene_resp, analyze_resp]):
+        service = InferenceService("192.168.1.109", 8092, 8093)
+        try:
+            resolved = []
+            service.resolved.connect(lambda path, result: resolved.append((path, result)))
+
+            service.lookup(entry)
+            assert _wait_for(lambda: resolved, qapp)
+
+            _, result = resolved[0]
+            # uploaded image was downscaled by 0.5 (1600/3200), so boxes
+            # scale back up by 2x to land in the original 3200x1600 space
+            assert result.objects[0]["box"] == [20, 40, 60, 80]
+            assert result.faces[0]["box"] == [100, 120, 140, 160]
+        finally:
+            service.stop()
+
+
 def test_unreachable_service_reports_error_without_crashing(tmp_path, qapp):
     import requests as requests_module
 

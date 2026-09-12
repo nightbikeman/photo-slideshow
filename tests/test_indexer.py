@@ -3,7 +3,9 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+import piexif
 import pytest
+from PIL import Image
 
 from photo_slideshow import indexer
 from photo_slideshow.indexer import PhotoEntry, build_index, filter_by_min_size, thin_bursts
@@ -78,6 +80,39 @@ def test_cache_schema_upgrade_reprocesses(tmp_photo_dir, tmp_path):
 
     entries = build_index(tmp_photo_dir, cache_path, rebuild=False)
     assert all(e.width is not None for e in entries)
+
+
+def test_exif_orientation_extracted(tmp_path):
+    root = tmp_path / "photos"
+    root.mkdir()
+    p = root / "rotated.jpg"
+    Image.new("RGB", (100, 50)).save(p, exif=piexif.dump({"0th": {piexif.ImageIFD.Orientation: 6}}))
+
+    entries = build_index(root, tmp_path / "cache.json", rebuild=True)
+    assert entries[0].exif_orientation == 6
+
+
+def test_exif_orientation_defaults_to_normal_without_a_tag(tmp_photo_dir, tmp_path):
+    entries = build_index(tmp_photo_dir, tmp_path / "cache.json", rebuild=True)
+    entry = _by_name(entries, "IMG_0003.jpg")  # no EXIF at all in this fixture
+    assert entry.exif_orientation == 1
+
+
+def test_cache_schema_upgrade_backfills_exif_orientation(tmp_path):
+    root = tmp_path / "photos"
+    root.mkdir()
+    p = root / "rotated.jpg"
+    Image.new("RGB", (100, 50)).save(p, exif=piexif.dump({"0th": {piexif.ImageIFD.Orientation: 6}}))
+    cache_path = tmp_path / "cache.json"
+    build_index(root, cache_path, rebuild=True)
+
+    old_schema = json.loads(cache_path.read_text())
+    for entry in old_schema:
+        del entry["exif_orientation"]
+    cache_path.write_text(json.dumps(old_schema))
+
+    entries = build_index(root, cache_path, rebuild=False)
+    assert entries[0].exif_orientation == 6
 
 
 def test_min_size_filtering(tmp_photo_dir, tmp_path):

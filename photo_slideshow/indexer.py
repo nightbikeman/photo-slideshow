@@ -48,6 +48,7 @@ class PhotoEntry:
     is_video: bool = False
     date_is_guess: bool = False  # True when neither Takeout JSON nor EXIF had a date, so file mtime was used instead
     duration_seconds: float | None = None  # videos only, best-effort
+    exif_orientation: int = 1  # raw EXIF tag (1-8, 1 = normal); photos only
 
     @property
     def taken_dt(self) -> datetime | None:
@@ -78,6 +79,21 @@ def _image_dimensions(path: Path) -> tuple[int | None, int | None]:
             return img.size
     except Exception:
         return None, None
+
+
+def _exif_orientation(path: Path) -> int:
+    """Raw EXIF orientation tag (1-8, 1 = normal/no correction needed).
+    Neither this module's own `_image_dimensions` nor app.py's
+    `load_pixmap` (which auto-rotates for on-screen display) expose this,
+    so anything that needs to map coordinates from the raw file's pixel
+    space onto what's actually displayed - e.g. inference.py's live face
+    detection boxes - needs to correct for it independently, using this."""
+    try:
+        with Image.open(path) as img:
+            exif = img.getexif()
+            return exif.get(274, 1) if exif else 1
+    except Exception:
+        return 1
 
 
 def _extract_video_still(path: Path, thumb_dir: Path) -> tuple[int | None, int | None, str | None]:
@@ -365,6 +381,7 @@ def build_index(
                 and "is_video" in prior
                 and "date_is_guess" in prior
                 and "duration_seconds" in prior
+                and "exif_orientation" in prior
                 and prior["mtime"] == stat.st_mtime
                 and prior["size"] == stat.st_size
             ):
@@ -398,16 +415,18 @@ def build_index(
         if is_video:
             width, height, display_path = _extract_video_still(path, thumb_cache_dir)
             duration_seconds = _video_duration(path)
+            exif_orientation = 1
         else:
             width, height = _image_dimensions(path)
             display_path = None
             duration_seconds = None
+            exif_orientation = _exif_orientation(path)
 
         return PhotoEntry(
             path=str(path), mtime=stat.st_mtime, size=stat.st_size,
             taken_ts=taken_ts, lat=lat, lon=lon, width=width, height=height,
             display_path=display_path, is_video=is_video, date_is_guess=date_is_guess,
-            duration_seconds=duration_seconds,
+            duration_seconds=duration_seconds, exif_orientation=exif_orientation,
         )
 
     if to_process:
