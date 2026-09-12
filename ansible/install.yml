@@ -60,7 +60,13 @@
     slideshow_inference_image_port: 8092
     slideshow_inference_scene_port: 8093
     slideshow_inference_classify_port: 8095
-    slideshow_video_burst_seconds: 5
+    # Disabled by default: on Raspberry Pi hardware, GStreamer's handling of
+    # unsupported embedded metadata tracks (e.g. GoPro's 'meta/x-gst-fourcc-mebx'
+    # GPS/telemetry track) can leave the V4L2 hardware decoder pipeline in a
+    # bad state that burns CPU in the background until the whole machine
+    # locks up - happened twice on kiwi in one day (2026-09-12) before this
+    # was turned off. Re-enable only after that GStreamer issue is fixed.
+    slideshow_video_burst_seconds: 0
     slideshow_video_burst_exclude_category: []
     # Empty means "let Qt pick its own default multimedia backend". On
     # Raspberry Pi OS, the ffmpeg backend PySide6 ships bundled in its wheel
