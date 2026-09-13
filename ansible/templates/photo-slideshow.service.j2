@@ -17,5 +17,14 @@ ExecStart={{ photo_slideshow_dir }}/.venv/bin/python3 {{ photo_slideshow_dir }}/
 Restart=on-failure
 RestartSec=5
 
+# Safety net against runaway memory growth (e.g. a native Qt Multimedia/
+# GStreamer leak - see the video-burst feature's history) turning into a
+# whole-machine lockup: caps this service's own cgroup well below total
+# RAM, so systemd's cgroup OOM kills (and Restart=on-failure above revives)
+# just this process long before memory pressure gets anywhere near what
+# locked up kiwi's entire machine twice on 2026-09-12.
+MemoryHigh=1536M
+MemoryMax=2560M
+
 [Install]
 WantedBy=graphical-session.target
