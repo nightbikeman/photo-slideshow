@@ -48,7 +48,7 @@ from urllib.parse import urlparse
 
 from .classify import ClassifyService
 from .geocode import cache_key
-from .image_render import render_captioned_image, render_error_placeholder
+from .image_render import _EXIF_ORIENTATION_ROTATION, render_captioned_image, render_error_placeholder
 from .indexer import (
     PhotoEntry,
     Playlist,
@@ -989,13 +989,22 @@ class _Handler(BaseHTTPRequestHandler):
         if result.error and not result.faces:
             self._write_json({"status": "unavailable", "message": f"Faces: unavailable ({result.error})"}, session_id)
             return
+        # The served photo (render_photo) always bakes in EXIF-orientation
+        # correction on top of the manual 'r'-key rotation - the face boxes
+        # (in raw, un-rotated pixel space) need that same combined rotation
+        # to land in the right place on the displayed image, not just the
+        # manual part. Matches the kiosk app's _render_faces formula.
+        total_rotation = (
+            _EXIF_ORIENTATION_ROTATION.get(entry.exif_orientation, 0)
+            + session.rotation_by_path.get(entry.path, 0)
+        ) % 360
         self._write_json(
             {
                 "status": "ok",
                 "faces": result.faces,
                 "width": entry.width or 0,
                 "height": entry.height or 0,
-                "rotation": session.rotation_by_path.get(entry.path, 0),
+                "rotation": total_rotation,
             },
             session_id,
         )

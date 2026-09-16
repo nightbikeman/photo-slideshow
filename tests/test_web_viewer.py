@@ -348,6 +348,36 @@ def test_faces_returns_boxes_once_inference_resolves(tmp_path):
         srv.stop()
 
 
+def test_faces_rotation_combines_exif_orientation_and_manual_rotate(tmp_path):
+    """Regression test: the served photo (render_photo) always bakes EXIF
+    orientation correction into the displayed image on top of any manual
+    'r'-key rotation - face boxes (given in raw, un-rotated pixel space)
+    need that same combined rotation to land in the right place, not just
+    the manual part, or they end up positioned for the wrong orientation
+    entirely (looking like no faces were found)."""
+    photo = tmp_path / "sideways.jpg"
+    Image.new("RGB", (80, 60)).save(photo)
+    entry = PhotoEntry(
+        path=str(photo), mtime=0, size=0, taken_ts=None, lat=None, lon=None,
+        width=80, height=60, exif_orientation=6,  # -> 90 degrees clockwise
+    )
+    srv = WebViewerServer(
+        entries=[entry], geocode_cache={}, port=0, interval_ms=1000, fade_ms=0,
+        inference=_FakeInference(result=InferenceResult(faces=[{"box": [0, 0, 1, 1]}])),
+    )
+    srv.start()
+    try:
+        opener, _ = _opener_with_cookies()
+        opener.open(f"http://127.0.0.1:{srv.port}/", timeout=5)
+        opener.open(f"http://127.0.0.1:{srv.port}/api/next", timeout=5)
+        opener.open(f"http://127.0.0.1:{srv.port}/api/rotate", timeout=5)  # manual +90 on top of it
+        resp = opener.open(f"http://127.0.0.1:{srv.port}/api/faces", timeout=5)
+        data = json.loads(resp.read())
+        assert data["rotation"] == 180  # 90 (exif) + 90 (manual)
+    finally:
+        srv.stop()
+
+
 def test_faces_unavailable_for_video_entries(tmp_path):
     entry = _make_video_entry(tmp_path)
     srv = WebViewerServer(
