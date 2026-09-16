@@ -1,0 +1,176 @@
+---
+# Installs the standalone resize service (../photo_slideshow/resize_service.py,
+# ../resize_main.py) as its own systemd *system* service, running under a
+# dedicated, unprivileged system account rather than whoever ran this
+# playbook - it's a network-facing service (trusted-LAN, no-auth, but still
+# network-facing), so it gets only the access it actually needs: read-only
+# access to resize_root (via a POSIX ACL, not broadened group/other
+# permissions on the library itself) and its own private code/venv/cache
+# directory, nothing else on the host. Offloads render_captioned_image's
+# decode/resize/JPEG-encode work, indexing, and EXIF/video-metadata dumps -
+# used by the kiosk app, the web viewer, and (in remote-library mode)
+# indexing itself - to this host instead of doing it on whatever (possibly
+# weak, possibly NFS-mounted) machine is actually running those. Independent
+# of install.yml/kiosk.yml: this can (and typically should) target a
+# completely different, beefier host.
+#
+# Usage (from the ansible/ directory):
+#   ansible-playbook -i inventory.ini install_resize_service.yml \
+#     -e resize_root=/home2/steve
+#
+# Add the target host to inventory.ini's [photo_slideshow_resize] group
+# first. Then point clients at it - install.yml/kiosk.yml's
+# slideshow_resize_host (+ slideshow_resize_port if not the default 8424).
+#
+# resize_root must be wherever *this* host actually stores the same photo
+# library a client indexes - not necessarily the same path the client uses
+# for it (e.g. a client mounting it over NFS sees its own mount point; this
+# host sees its own local path to the same files). A client sends paths
+# relative to its own photo_dir, which are resolved against resize_root
+# here, so the two must refer to the exact same directory tree. The
+# dedicated service user gets read+execute on resize_root itself via ACL
+# (needed if, as is typical, that directory belongs to a real personal
+# account and isn't otherwise world-readable) - subdirectories under it
+# (e.g. resize_root/Pictures) need their own sufficient permissions for the
+# service to actually read into them; this playbook doesn't widen those,
+# since that's a judgment call about what should be exposed, not something
+# to do silently. A private subdirectory that stays unreadable to the
+# service is just quietly excluded from the index, not an error.
+#
+# Code gets here the same way install.yml's does: rsync'd from this local
+# checkout (needs the `rsync` binary + the ansible.posix collection,
+# already required for the ACL task below too), landing in the dedicated
+# user's own home directory rather than whoever ran this playbook's.
+
+- name: Install and configure the photo resize service
+  hosts: photo_slideshow_resize
+  become: true
+
+  vars:
+    resize_service_user: photo-resize
+    photo_slideshow_dir: "/var/lib/{{ resize_service_user }}/photo-slideshow"
+    resize_root: "{{ ansible_facts['env']['HOME'] }}/Pictures"
+    resize_port: 8424
+    enable_service: true
+
+  tasks:
+    - name: Install system packages (RedHat/Fedora family)
+      ansible.builtin.package:
+        name:
+          - python3
+          - python3-pip
+          # provides ffprobe, used by /video-metadata (see indexer.py's
+          # read_video_metadata_dump) - same package install.yml uses for
+          # the kiosk's own 'i' overlay
+          - ffmpeg-free
+        state: present
+      when: ansible_facts['os_family'] == "RedHat"
+
+    - name: Install system packages (Debian/Ubuntu family)
+      ansible.builtin.package:
+        name: [python3, python3-pip, python3-venv, ffmpeg]
+        state: present
+      when: ansible_facts['os_family'] == "Debian"
+
+    - name: Create the dedicated resize-service system user
+      ansible.builtin.user:
+        name: "{{ resize_service_user }}"
+        system: true
+        shell: /sbin/nologin
+        home: "/var/lib/{{ resize_service_user }}"
+        create_home: true
+
+    - name: Grant the resize-service user read access to every existing file/directory under resize_root
+      ansible.builtin.command:
+        cmd: setfacl -R -m u:{{ resize_service_user }}:rx {{ resize_root }}
+      changed_when: true
+      # Real libraries are rarely permission-uniform throughout - files added
+      # by different tools/imports over the years can end up more
+      # restrictive (e.g. 750, no "other" access) than the directories
+      # holding them, even when the directories themselves are traversable.
+      # A single non-recursive grant on resize_root only fixes traversal
+      # into the tree, not reading files with their own tighter permissions
+      # further down - confirmed the hard way: kiwi's kiosk hit real,
+      # scattered FileNotFoundErrors trying to render photos that were
+      # actually present but unreadable to this user specifically.
+
+    - name: Ensure new files/directories created under resize_root later inherit that access
+      ansible.builtin.command:
+        cmd: setfacl -R -m d:u:{{ resize_service_user }}:rx {{ resize_root }}
+      changed_when: true
+
+    - name: Sync the app source to a staging directory
+      become: false
+      ansible.posix.synchronize:
+        src: "{{ (playbook_dir + '/..') | realpath }}/"
+        dest: "/tmp/photo-slideshow-resize-sync/"
+        delete: true
+        rsync_opts:
+          - "--exclude=.git"
+          - "--exclude=.venv"
+          - "--exclude=__pycache__"
+          - "--exclude=.pytest_cache"
+          - "--exclude=ansible"
+
+    - name: Copy the staged source into place, owned by the resize-service user
+      ansible.builtin.command:
+        cmd: >-
+          rsync -a --delete --itemize-changes
+          --chown={{ resize_service_user }}:{{ resize_service_user }}
+          /tmp/photo-slideshow-resize-sync/ {{ photo_slideshow_dir }}/
+      register: app_sync
+      changed_when: app_sync.stdout | trim != ''
+
+    - name: Install Python dependencies into a virtualenv
+      become_user: "{{ resize_service_user }}"
+      ansible.builtin.pip:
+        requirements: "{{ photo_slideshow_dir }}/requirements.txt"
+        virtualenv: "{{ photo_slideshow_dir }}/.venv"
+        virtualenv_command: python3 -m venv
+      register: pip_install
+
+    - name: Install optional dependencies build_index() needs for full library coverage
+      become_user: "{{ resize_service_user }}"
+      ansible.builtin.pip:
+        name:
+          # requirements.txt lists these as optional (a lightweight client
+          # need not have them), but /index is meant to be the *complete*
+          # index for remote-library clients - without these, videos and
+          # HEIC/HEIF photos are silently skipped entirely, not just
+          # rendered without extra detail.
+          - opencv-python-headless
+          - pillow-heif
+        virtualenv: "{{ photo_slideshow_dir }}/.venv"
+      register: pip_install_optional
+
+    - name: Install the systemd system unit
+      ansible.builtin.template:
+        src: photo-slideshow-resize.service.j2
+        dest: /etc/systemd/system/photo-slideshow-resize.service
+        mode: "0644"
+      register: unit_file
+
+    - name: Reload the systemd daemon
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: unit_file.changed
+
+    - name: Determine whether the running service is now stale
+      ansible.builtin.set_fact:
+        resize_service_needs_restart: >-
+          {{ unit_file.changed or app_sync.changed | default(false)
+          or pip_install.changed or pip_install_optional.changed }}
+
+    - name: Enable and start the resize service
+      ansible.builtin.systemd:
+        name: photo-slideshow-resize.service
+        enabled: true
+        state: started
+      when: enable_service | bool and not resize_service_needs_restart
+
+    - name: Enable and restart the resize service (code or unit changed)
+      ansible.builtin.systemd:
+        name: photo-slideshow-resize.service
+        enabled: true
+        state: restarted
+      when: enable_service | bool and resize_service_needs_restart

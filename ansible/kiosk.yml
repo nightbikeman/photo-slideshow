@@ -56,6 +56,9 @@
     slideshow_inference_image_port: 8092
     slideshow_inference_scene_port: 8093
     slideshow_inference_classify_port: 8095
+    slideshow_resize_host: ""
+    slideshow_resize_port: 8424
+    slideshow_remote_library: false
     # Disabled by default: on Raspberry Pi hardware, GStreamer's handling of
     # unsupported embedded metadata tracks (e.g. GoPro's 'meta/x-gst-fourcc-mebx'
     # GPS/telemetry track) can leave the V4L2 hardware decoder pipeline in a

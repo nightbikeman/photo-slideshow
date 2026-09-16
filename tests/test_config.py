@@ -110,3 +110,40 @@ def test_inference_classify_port_from_config_and_cli():
 
     settings = resolve_settings(_args(dir="/photos", inference_classify_port=9200), config)
     assert settings.inference_classify_port == 9200
+
+
+def test_remote_library_defaults_to_false_and_requires_dir():
+    settings = resolve_settings(_args(dir="/photos"), {})
+    assert settings.remote_library is False
+
+    with pytest.raises(ValueError):
+        resolve_settings(_args(), {})
+
+
+def test_remote_library_allows_missing_dir():
+    settings = resolve_settings(_args(remote_library=True), {})
+    assert settings.remote_library is True
+    assert settings.dir is None
+
+
+def test_remote_library_from_config_file():
+    config = {"remote_library": True}
+    settings = resolve_settings(_args(), config)
+    assert settings.remote_library is True
+    assert settings.dir is None
+
+
+def test_resize_host_defaults_to_disabled():
+    settings = resolve_settings(_args(dir="/photos"), {})
+    assert settings.resize_host is None
+    assert settings.resize_port == 8424
+
+
+def test_resize_host_from_config_and_cli():
+    config = {"resize_host": "192.168.1.109"}
+    settings = resolve_settings(_args(dir="/photos"), config)
+    assert settings.resize_host == "192.168.1.109"
+
+    settings = resolve_settings(_args(dir="/photos", resize_host="10.0.0.5", resize_port=9424), config)
+    assert settings.resize_host == "10.0.0.5"
+    assert settings.resize_port == 9424

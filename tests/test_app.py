@@ -1,3 +1,4 @@
+import io
 import json
 import time
 from datetime import time as dt_time
@@ -51,14 +52,13 @@ def window(qapp, tmp_path):
 
 # -- image loading -----------------------------------------------------
 
-def test_load_pixmap_rotates_per_exif_orientation(qapp, tmp_path):
-    """Regression test: plain QPixmap(path) ignores EXIF orientation
-    entirely (Qt only applies it when explicitly asked via
-    QImageReader.setAutoTransform), so a portrait photo stored with
-    landscape pixel data plus a rotation tag would otherwise render
-    sideways for every photo that Qt can decode directly - i.e. nearly
-    all of them, not just the rare ones that fall through to the Pillow
-    fallback."""
+def test_load_pixmap_returns_the_raw_undecorated_frame(qapp, tmp_path):
+    """load_pixmap itself no longer applies EXIF orientation (or anything
+    else) - it always returns the frame exactly as decoded, whether that
+    came from a local read or (see the resize_client tests below) a remote
+    fetch, so both sources are interchangeable to the pixmap cache. EXIF +
+    manual rotation are combined and applied once, later, in
+    _apply_pixmap - see test_apply_pixmap_combines_exif_and_manual_rotation."""
     import piexif
 
     path = tmp_path / "sideways.jpg"
@@ -68,7 +68,124 @@ def test_load_pixmap_rotates_per_exif_orientation(qapp, tmp_path):
 
     pixmap = load_pixmap(str(path))
     assert pixmap is not None and not pixmap.isNull()
-    assert (pixmap.width(), pixmap.height()) == (50, 100)
+    assert (pixmap.width(), pixmap.height()) == (100, 50)
+
+
+def test_load_pixmap_uses_resize_client_when_given_and_not_a_video(qapp, tmp_path):
+    path = tmp_path / "photo.jpg"
+    Image.new("RGB", (100, 50)).save(path)
+    entry = PhotoEntry(path=str(path), mtime=0, size=0, taken_ts=None, lat=None, lon=None)
+
+    calls = []
+
+    class _FakeResizeClient:
+        def render(self, entry, caption, rotation, correct_exif=True):
+            calls.append((entry.path, caption, rotation, correct_exif))
+            buf = __import__("io").BytesIO()
+            Image.new("RGB", (30, 20)).save(buf, format="PNG")
+            return buf.getvalue()
+
+    pixmap = load_pixmap(str(path), entry, _FakeResizeClient())
+    assert calls == [(str(path), "", 0, False)]
+    assert (pixmap.width(), pixmap.height()) == (30, 20)
+
+
+def test_load_pixmap_falls_back_to_local_when_resize_client_fails(qapp, tmp_path):
+    path = tmp_path / "photo.jpg"
+    Image.new("RGB", (100, 50)).save(path)
+    entry = PhotoEntry(path=str(path), mtime=0, size=0, taken_ts=None, lat=None, lon=None)
+
+    class _FailingResizeClient:
+        def render(self, entry, caption, rotation, correct_exif=True):
+            raise ConnectionError("fedora is down")
+
+    pixmap = load_pixmap(str(path), entry, _FailingResizeClient())
+    assert pixmap is not None and not pixmap.isNull()
+    assert (pixmap.width(), pixmap.height()) == (100, 50)
+
+
+def test_load_pixmap_uses_resize_client_for_videos_too(qapp, tmp_path):
+    """A video's still-frame thumbnail is only resolvable by the resize
+    service in remote-library mode (see resize_client.py's
+    build_identity_relative_path_map) - load_pixmap itself doesn't know
+    which mode it's in, so it always tries resize_client and leaves the
+    "can this be resolved" decision to ResizeClient.render's own KeyError."""
+    still = tmp_path / "still.jpg"
+    Image.new("RGB", (100, 50)).save(still)
+    entry = PhotoEntry(
+        path=str(tmp_path / "clip.mp4"), mtime=0, size=0, taken_ts=None, lat=None, lon=None,
+        display_path=str(still), is_video=True,
+    )
+
+    calls = []
+
+    class _FakeResizeClient:
+        def render(self, entry, caption, rotation, correct_exif=True):
+            calls.append((entry.path, caption, rotation, correct_exif))
+            buf = __import__("io").BytesIO()
+            Image.new("RGB", (30, 20)).save(buf, format="PNG")
+            return buf.getvalue()
+
+    pixmap = load_pixmap(str(still), entry, _FakeResizeClient())
+    assert calls == [(str(tmp_path / "clip.mp4"), "", 0, False)]
+    assert (pixmap.width(), pixmap.height()) == (30, 20)
+
+
+def test_load_pixmap_falls_back_to_local_for_videos_when_unresolvable(qapp, tmp_path):
+    """Outside remote-library mode, ResizeClient.render can't resolve a
+    video's (machine-local) thumbnail and raises - load_pixmap must fall
+    back to reading it locally, same as any other resize_client failure."""
+    still = tmp_path / "still.jpg"
+    Image.new("RGB", (100, 50)).save(still)
+    entry = PhotoEntry(
+        path=str(tmp_path / "clip.mp4"), mtime=0, size=0, taken_ts=None, lat=None, lon=None,
+        display_path=str(still), is_video=True,
+    )
+
+    class _FailingResizeClient:
+        def render(self, *a, **k):
+            raise KeyError(still)
+
+    pixmap = load_pixmap(str(still), entry, _FailingResizeClient())
+    assert pixmap is not None and not pixmap.isNull()
+    assert (pixmap.width(), pixmap.height()) == (100, 50)
+
+
+def test_apply_pixmap_combines_exif_and_manual_rotation(window):
+    """_apply_pixmap is now the single place EXIF orientation and the
+    manual 'r'-key rotation are combined - the same formula _render_faces
+    already uses - regardless of where the raw pixmap came from. Uses a
+    square window so KeepAspectRatio scaling can't mask a 90-degree
+    rotation's width/height swap the way a differently-shaped window might."""
+    window.resize(2000, 2000)
+    entry = PhotoEntry(
+        path="/photos/sideways.jpg", mtime=0, size=0, taken_ts=None, lat=None, lon=None, exif_orientation=1,
+    )
+    window.current_entry = entry
+    raw = QPixmap(100, 50)  # landscape source
+
+    window.rotation_by_path[entry.path] = 0
+    window._apply_pixmap(raw)
+    unrotated = window.image_label.pixmap()
+    assert unrotated.width() > unrotated.height()
+
+    window.rotation_by_path[entry.path] = 90
+    window._apply_pixmap(raw)
+    rotated = window.image_label.pixmap()
+    assert rotated.height() > rotated.width()
+
+    # Now prove EXIF orientation alone (no manual rotation) has the same effect.
+    window.rotation_by_path[entry.path] = 0
+    entry.exif_orientation = 6
+    window._apply_pixmap(raw)
+    exif_rotated = window.image_label.pixmap()
+    assert exif_rotated.height() > exif_rotated.width()
+
+    # And that EXIF (+90) + manual (+90) combine to 180 - back to landscape.
+    window.rotation_by_path[entry.path] = 90
+    window._apply_pixmap(raw)
+    combined = window.image_label.pixmap()
+    assert combined.width() > combined.height()
 
 
 def test_display_self_corrects_once_a_racing_preload_finishes(qapp, tmp_path):
@@ -189,6 +306,45 @@ def test_i_key_toggles_exif_panel_and_pauses_timer(window):
     _press(window, Qt.Key.Key_I)
     assert window.exif_panel.isVisible() is False
     assert window.timer.isActive() is True
+
+
+def test_get_metadata_dump_uses_resize_client_for_photos(window):
+    entry = window.current_entry
+
+    class _FakeResizeClient:
+        def get_exif(self, e):
+            return [("Make", "FakeCam")]
+
+        def get_video_metadata(self, e):
+            raise AssertionError("should not be called for a photo")
+
+    window.resize_client = _FakeResizeClient()
+    assert window._get_metadata_dump(entry) == [("Make", "FakeCam")]
+
+
+def test_get_metadata_dump_uses_video_metadata_for_videos(window):
+    entry = PhotoEntry(path="/videos/clip.mp4", mtime=0, size=0, taken_ts=None, lat=None, lon=None, is_video=True)
+
+    class _FakeResizeClient:
+        def get_video_metadata(self, e):
+            return [("format_name", "mp4")]
+
+        def get_exif(self, e):
+            raise AssertionError("should not be called for a video")
+
+    window.resize_client = _FakeResizeClient()
+    assert window._get_metadata_dump(entry) == [("format_name", "mp4")]
+
+
+def test_get_metadata_dump_falls_back_locally_when_resize_client_fails(window):
+    entry = window.current_entry  # /photos/0.jpg - doesn't exist on disk either
+
+    class _FailingResizeClient:
+        def get_exif(self, e):
+            raise ConnectionError("fedora is down")
+
+    window.resize_client = _FailingResizeClient()
+    assert window._get_metadata_dump(entry) == []  # best-effort empty result, not a crash
 
 
 # -- scene/object/face detection --------------------------------------------
@@ -878,6 +1034,39 @@ def test_navigating_while_casting_pushes_each_photo(qapp, tmp_path):
             win.close()
 
 
+def test_cast_push_falls_back_to_placeholder_when_render_totally_fails(qapp, tmp_path):
+    """Remote-library mode: entry.path is an opaque relative id with no
+    local file behind it - if the resize client also fails, _push_to_cast
+    must not crash, and should still push valid (placeholder) JPEG bytes."""
+    entries = [
+        PhotoEntry(path="Pictures/nope.jpg", mtime=0, size=0, taken_ts=1000.0, lat=None, lon=None),
+    ]
+    mock_session = MagicMock()
+
+    class _FailingResizeClient:
+        def render(self, entry, caption, rotation, correct_exif=True):
+            raise ConnectionError("fedora is down")
+
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch.object(app_mod, "CastSession", return_value=mock_session):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            chromecast_name="Living Room TV", chromecast_port=0,
+            remote_control_enabled=False,
+        )
+        try:
+            win.resize_client = _FailingResizeClient()
+            _press(win, Qt.Key.Key_C)  # must not crash despite the render failure
+            assert mock_session.push.call_count == 1
+            pushed_bytes = mock_session.push.call_args.args[0]
+            assert isinstance(pushed_bytes, (bytes, bytearray))
+            Image.open(io.BytesIO(pushed_bytes))  # valid JPEG, doesn't raise
+        finally:
+            win.close()
+
+
 def test_no_chromecast_name_means_no_session(window):
     """The `window` fixture doesn't pass chromecast_name."""
     assert window.cast_session is None
@@ -926,6 +1115,29 @@ def test_qr_shown_only_while_casting(qapp, tmp_path):
 
             _press(win, Qt.Key.Key_C)  # stop casting
             assert win.remote_qr_label.isVisible() is False
+        finally:
+            win.close()
+
+
+def test_w_key_toggles_web_viewer_qr(qapp, tmp_path):
+    entries = _entries_with_real_images(tmp_path)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            web_viewer_port=8423,
+        )
+        try:
+            assert win.web_qr_label.isVisible() is False
+
+            _press(win, Qt.Key.Key_W)
+            assert win.web_qr_label.isVisible() is True
+            assert not win.web_qr_label.pixmap().isNull()
+
+            _press(win, Qt.Key.Key_W)
+            assert win.web_qr_label.isVisible() is False
         finally:
             win.close()
 
@@ -1145,6 +1357,56 @@ def test_h_key_toggles_help_and_pauses_timer(window):
     _press(window, Qt.Key.Key_H)
     assert window.help_label.isVisible() is False
     assert window.timer.isActive() is True
+
+
+# -- video metadata in the 'i' overlay --------------------------------------
+
+def test_i_key_shows_video_metadata_for_video_entry(qapp, tmp_path):
+    entries = _entries(2)
+    entries[0].is_video = True
+    entries[0].display_path = entries[0].path  # avoid touching the filesystem
+
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch("photo_slideshow.app.read_video_metadata_dump", return_value=[("Video #0 codec", "H.264")]) as mock_dump, \
+         patch("photo_slideshow.app.read_exif_dump") as mock_exif:
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+        )
+        try:
+            win._advance(entries[0], animate=False)
+            _press(win, Qt.Key.Key_I)
+            text = win.exif_content.text()
+            assert "Video metadata:" in text
+            assert "Video #0 codec: H.264" in text
+            assert "EXIF tags:" not in text
+            mock_dump.assert_called_with(entries[0].path)
+            mock_exif.assert_not_called()
+        finally:
+            win.close()
+
+
+def test_i_key_shows_none_found_when_ffprobe_unavailable(qapp, tmp_path):
+    entries = _entries(1)
+    entries[0].is_video = True
+    entries[0].display_path = entries[0].path
+
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch("photo_slideshow.app.read_video_metadata_dump", return_value=[]):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+        )
+        try:
+            win._advance(entries[0], animate=False)
+            _press(win, Qt.Key.Key_I)
+            assert "Video metadata:\n  (none found)" in win.exif_content.text()
+        finally:
+            win.close()
 
 
 # -- video badge ----------------------------------------------------------

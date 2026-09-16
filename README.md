@@ -43,6 +43,11 @@ Optional, not required to run:
   files (Live Photos, video clips) so they show up in the slideshow instead
   of being skipped
 - `pychromecast` — casts the current photo to a Chromecast with the `c` key
+- `ffprobe` (from [ffmpeg](https://ffmpeg.org/), a system package rather than
+  a Python one — e.g. `dnf install ffmpeg`/`ffmpeg-free` or
+  `apt install ffmpeg`) — shows video container/codec metadata in the `i`
+  overlay; only reads headers, never decodes a frame, so it's unrelated to
+  (and unaffected by) any video *playback* issues
 
 Everything including these optionals, plus the test suite's own dependencies,
 is in `requirements-dev.txt`.
@@ -97,10 +102,14 @@ routine settings change.
 | `--chromecast-port` | `8421` | Port used to serve the currently-cast photo to the Chromecast |
 | `--no-remote-control` | remote control enabled | Disable the mobile web remote control page |
 | `--remote-control-port` | `8422` | Port for the mobile web remote control page |
+| `--web-viewer-port` | `8423` | Port of the independent web viewer (a separate process, see below); used here only to build the QR code shown by the `w` key |
 | `--inference-host` | none (disabled) | Host/IP of a LAN box running the scene/object/face detection services (see below); adds that info to the `i` overlay |
 | `--inference-image-port` | `8092` | Port of image-service's `/analyze` endpoint (object + face detection) on `--inference-host` |
 | `--inference-scene-port` | `8093` | Port of scene-service's `/classify` endpoint (scene classification) on `--inference-host` |
 | `--inference-classify-port` | `8095` | Port of the category/keyword-filter service's endpoints (see below) on `--inference-host`, used by the `f` filter picker |
+| `--resize-host` | none (renders locally) | Host/IP of a LAN box running the standalone resize service (see below) to offload photo decode/resize/JPEG-encode work to - speeds up the on-screen slideshow itself as well as casting (`c`) - handy when this machine's own disk access to the library is slow (e.g. NFS) or its CPU is weak |
+| `--resize-port` | `8424` | Port of the resize service on `--resize-host` |
+| `--remote-library` | disabled | Fetch the photo index from `--resize-host` instead of scanning `--dir` locally - for a machine with no (or only slow) local access to the library at all. Requires `--resize-host`; `--dir` isn't needed in this mode |
 | `--video-burst-seconds` | `5` | When a video's turn comes up, play this many seconds of it live (silently, from a random start offset) instead of just showing its still frame; `0` disables this, keeping videos as always-a-still |
 | `--video-burst-exclude-category` | none | Category label (scene/object/face, as classified by the service on `--inference-classify-port`) whose videos should never live-burst, only ever show their still frame. Repeatable; requires `--inference-host` |
 
@@ -111,12 +120,16 @@ routine settings change.
 - `→` — next photo
 - `←` — previous photo
 - `Space` / `p` — pause/resume (shows a "⏸ Paused" badge while paused)
-- `i` — toggle an overlay dumping the current photo's full EXIF data (file
-  path, dimensions, date, GPS, resolved location, every EXIF tag found) —
-  for examining photos, not meant to look nice; auto-advance pauses while
-  it's open and the overlay updates as you navigate with `←`/`→`. It also
-  shows a QR code for downloading the original file from another device on
-  the same local network (e.g. scan it with a phone) — see below for what
+- `i` — toggle an overlay dumping the current item's full metadata: for a
+  photo, file path, dimensions, date, GPS, resolved location, and every EXIF
+  tag found; for a video, the same file/date/GPS info plus its container and
+  stream metadata (codec, resolution, frame rate, duration, bit rate, and
+  any embedded tags) read via `ffprobe` (see the optional dependencies above
+  — without it, the overlay just shows "(none found)" for the video section)
+  — for examining photos/videos, not meant to look nice; auto-advance pauses
+  while it's open and the overlay updates as you navigate with `←`/`→`. It
+  also shows a QR code for downloading the original file from another device
+  on the same local network (e.g. scan it with a phone) — see below for what
   "local" means here. With `--inference-host` set, it also shows a scene
   guess, detected objects, and detected/recognized faces — see below.
 - `f` — open a scrollable picker of suggested scene/object/face keywords
@@ -138,6 +151,8 @@ routine settings change.
 - `r` — rotate the current photo 90° clockwise (display only, doesn't
   touch the file on disk); remembered per-photo for the rest of the run,
   so it stays rotated if that photo comes up again
+- `w` — show/hide a QR code (bottom-right) linking to the independent web
+  viewer — a separate, standalone service, not this same photo; see below
 - `h` — toggle a help overlay listing all of these
 - While casting, a QR code near the top-left links to a mobile web remote
   with buttons for everything above except help — see below
@@ -185,6 +200,124 @@ idea being you're across the room looking at the TV, not standing next to
 the Pi, so that's when you actually want your phone in hand. Nothing
 about the remote page itself requires casting to be configured or active;
 it always works, the QR is just contextual.
+
+### About the web viewer
+
+A separate, standalone service (`web_main.py`, its own systemd unit) for
+browsing the photo library from anywhere in the house — not this same
+kiosk app, and not a mirror of whatever it's currently showing. Each
+browser that opens the page gets its own auto-advancing, independently
+shuffled slideshow over the same library; two people looking at their
+phones at the same time see two different photos on their own timers, not
+a shared, synced feed. It keeps working even if the kiosk app (or its
+graphical session) isn't running, since it has no dependency on either.
+
+Same "trusted home LAN, no login" stance as the download link, casting,
+and remote control above. Run it with:
+
+```
+python3 web_main.py --dir "/path/to/Takeout/Google Photos" --port 8423
+```
+
+or as its own systemd service (see "Running it automatically" below). It
+reads the same config file as the kiosk app, so `--dir`, `--exclude`,
+`--interval`, `--fade-ms`, etc. only need to be set in one place. The `w`
+key on the kiosk shows a QR code linking to it — that's the *only* thing
+the kiosk app knows about the web viewer; pressing `w` doesn't start it,
+and the two processes never talk to each other.
+
+Captions use whichever place names the kiosk app has already
+reverse-geocoded into the shared cache; the web viewer never performs its
+own live lookups (to avoid hitting OpenStreetMap's Nominatim rate limit
+twice, and to avoid two processes writing the same cache file at once), so
+a very new photo's location may show blank until the kiosk has resolved it.
+
+Every photo it serves is decoded, resized, and JPEG-encoded on request - on
+weak hardware or a slow disk (e.g. a Raspberry Pi reading a photo library
+over NFS), that render can take a second or more, right when you're
+navigating. It preloads the next never-before-seen photo in the background
+as soon as any navigation response goes out, and caches renders so
+repeat/rapid navigation doesn't redo the work - see `--resize-host` below
+for offloading the render itself to a faster machine, the other half of
+the fix.
+
+### About the resize service
+
+A second standalone service (`resize_main.py`, its own systemd unit,
+typically on a *different*, beefier host than the kiosk/web viewer) that
+offloads photo-library work to that host instead of doing it locally -
+decode/resize/JPEG-encode behind the on-screen slideshow itself, casting,
+and the web viewer's photos, plus (with `--remote-library`, see below)
+indexing and the `i` overlay's EXIF/video-metadata dumps. Point a client
+at it with `--resize-host` (+ `--resize-port`, default `8424`) - worth it
+when the client's own disk access to the library is slow (e.g. NFS) or its
+CPU is weak, since a LAN box with fast local disk access to the *same*
+library and more CPU can do this work far quicker. On its own, `--resize-host`
+is a pure speed optimization: any failure (host unreachable, timeout) falls
+back to doing the work locally, exactly as if it were never set, and video
+entries (whose still-frame thumbnail is a machine-local cache file, not
+something the resize service can resolve for rendering) always render
+locally regardless.
+
+Run it with:
+
+```
+python3 resize_main.py --root /path/to/the/same/library --port 8424
+```
+
+`--root` is wherever *this* host actually stores the library - not
+necessarily the client's own path to it (e.g. the client's NFS mount point
+vs. this host's local path to the same files) - since the client sends
+paths relative to its own `dir`, resolved against `--root` here. See
+"Ansible" below for `install_resize_service.yml`, which deploys this to a
+host of your choosing and wires `slideshow_resize_host`/`slideshow_resize_port`
+into the client(s)' config.
+
+With `--remote-library` (client-side, see the options table above) set
+alongside `--resize-host`, a client stops reading the library directly at
+all - indexing (`build_index`, run *here* instead of on the client), the
+`i` overlay's EXIF/video-metadata dumps, and every photo render all go
+through this service, and the client's own `--dir`/NFS mount become
+unnecessary. Unlike plain `--resize-host`, this genuinely has no local
+fallback: the client's index cache persists locally so it can still boot
+and know its playlist during a brief outage, but rendering a photo
+requires this service to actually be reachable (a placeholder image is
+shown otherwise, not a crash).
+
+A cold `/index` build (a full `build_index()` scan) reads every photo/video
+in the library, and `systemctl status`/cgroup memory accounting will show
+that climbing into the multiple-GB range as it does - that's page cache for
+the files it's read (confirmed via `memory.stat`: file-backed cache well
+into the tens of GB vs. under 1GB of the process's own actual (anon) memory
+on a real ~130k-photo/~7k-video library), not a leak, and the kernel
+reclaims it freely under real memory pressure. The systemd unit
+deliberately sets no `MemoryHigh` for this reason - see its own comment for
+why a tight one made a large cold build stall badly (throttling to force
+cache reclaim it didn't actually need to give back). It does set
+`RuntimeMaxSec=1d` + `Restart=always` though - unrelated to that page-cache
+non-issue, just cheap defense-in-depth against genuinely unbounded growth
+over a long uptime (nothing currently known to leak here, but e.g. the
+kiosk's own `InferenceService`/`ClassifyService` caches never evict
+entries, so the same posture is worth having by default) - comfortably
+longer than any observed cold `/index` build so it never interrupts one.
+
+`install_resize_service.yml` runs this under its own dedicated,
+unprivileged system account (not whoever deployed it) as a system-level
+systemd service, not a per-user one like the kiosk/web-viewer units - a
+network-facing process only gets the access it actually needs. It's
+granted read access recursively under `--root` via a POSIX ACL (both an
+access ACL for everything already there and a default ACL so anything
+added to the library later inherits it too) rather than broadening that
+directory tree's normal owner/group/other permissions - a real library
+accumulated over years is rarely permission-uniform throughout (e.g. some
+files ending up `750`, unreadable to anyone but their owner, even under an
+otherwise `755` directory), so a single grant on `--root` alone isn't
+enough; confirmed the hard way when a subset of real photos rendered as
+"could not load image" until the grant was made recursive. A path this
+account still can't read (e.g. one you deliberately keep more restrictive
+even than that) is silently excluded from the index rather than causing an
+error - widening that further is a deliberate call for you to make, not
+something the playbook does on your behalf.
 
 ### About the QR download link
 
@@ -352,6 +485,20 @@ all settings live in the config file, so changing one is just
 (`Environment=PYTHONUNBUFFERED=1` in the unit means they show up live, not
 just on exit): `journalctl --user -u photo-slideshow.service -f`.
 
+The independent web viewer (see "About the web viewer" above) is a
+separate unit, installed the same way:
+
+```bash
+cp systemd/photo-slideshow-web.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now photo-slideshow-web.service
+```
+
+Unlike the kiosk unit, it isn't tied to `graphical-session.target` — no
+display dependency at all — so it keeps running independently of whether
+the kiosk service (or session) is up. Logs: `journalctl --user -u
+photo-slideshow-web.service -f`.
+
 ### Option B: Ansible (installs dependencies + the service)
 
 ```bash
@@ -360,11 +507,12 @@ ansible-playbook -i inventory.ini install.yml
 ```
 
 This creates a venv in the repo, installs `requirements.txt` into it,
-templates `~/.config/photo-slideshow/config.yaml` and the systemd unit from
-Option A, and enables the service. Override the photo directory, interval,
-excludes, etc. with `-e` — the service is automatically restarted whenever
-the rendered config file changes, so re-running the playbook is all that's
-needed to reconfigure an already-installed instance:
+templates `~/.config/photo-slideshow/config.yaml` and both systemd units
+from Option A (the kiosk service and the independent web viewer service),
+and enables both. Override the photo directory, interval, excludes, etc.
+with `-e` — each service is automatically restarted whenever the rendered
+config file (or its own unit file) changes, so re-running the playbook is
+all that's needed to reconfigure an already-installed instance:
 
 ```bash
 ansible-playbook -i inventory.ini install.yml \
@@ -404,6 +552,25 @@ Pi 4 with its own desktop session — worth knowing if you hit a
 first-install slowdown: `pip install`ing PySide6's ~200MB+ wheel onto an SD
 card can spike load high enough that even `systemctl --user status` briefly
 stalls. It clears on its own once the install finishes; it isn't a hang.)
+
+The resize service (see "About the resize service" above) is a separate
+playbook, since it typically targets a completely different host from
+install.yml/kiosk.yml:
+
+```bash
+# add the target host under [photo_slideshow_resize] in inventory.ini first
+ansible-playbook -i inventory.ini install_resize_service.yml \
+  -e resize_root=/path/to/the/same/library
+```
+
+then point client(s) at it by re-running install.yml/kiosk.yml with
+`-e slideshow_resize_host=<that host>` — since neither playbook persists
+settings from a previous run, add it alongside every other `-e` override
+that instance already uses, not just this new one, or those get silently
+reset to their defaults. Add `-e slideshow_remote_library=true` too for
+full remote-library mode (see "About the resize service" above for what
+its first cold `/index` build's memory use looks like and why that's
+expected).
 
 This option (A or B) is for running the slideshow under your own
 already-logged-in desktop session. For a dedicated single-purpose machine
@@ -462,8 +629,8 @@ that made the `--min-size` rollout painless), exclude-pattern pruning, video
 still extraction, geocoding (mocked network calls), config precedence, the
 slideshow window's navigation/pause/active-hours/fade-animation state
 machines (headless, via `QT_QPA_PLATFORM=offscreen`), the download/cast/
-remote-control embedded HTTP servers (real requests over real sockets, not
-mocked), and casting's caption rendering + rotation handling.
+remote-control/web-viewer embedded HTTP servers (real requests over real
+sockets, not mocked), and casting's caption rendering + rotation handling.
 
 ## Notes
 

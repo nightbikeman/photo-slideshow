@@ -1,0 +1,41 @@
+# Standalone systemd --user unit for the independent web viewer
+# (web_main.py) - a separate process from the kiosk slideshow, with no
+# display/X11 dependency, so it keeps working even when the kiosk app or
+# its graphical session isn't running.
+#
+# Assumes the app is installed at ~/.local/share/photo-slideshow with its
+# Python dependencies in a venv there (this is what the Ansible playbook in
+# ansible/ sets up). All settings (photo dir, interval, port, ...) come
+# from ~/.config/photo-slideshow/config.yaml (the same file the kiosk
+# service reads), rather than flags on ExecStart, so this unit file itself
+# never needs to change.
+#
+# Manual install:
+#   mkdir -p ~/.config/systemd/user ~/.config/photo-slideshow
+#   cp systemd/photo-slideshow-web.service ~/.config/systemd/user/
+#   cp config.example.yaml ~/.config/photo-slideshow/config.yaml   # then edit it
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now photo-slideshow-web.service
+#
+# After editing the config file: systemctl --user restart photo-slideshow-web.service
+# Logs: journalctl --user -u photo-slideshow-web.service -f
+
+[Unit]
+Description=Photo Slideshow Web Viewer
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=%h/.local/share/photo-slideshow
+ExecStart=%h/.local/share/photo-slideshow/.venv/bin/python3 %h/.local/share/photo-slideshow/web_main.py
+Restart=on-failure
+RestartSec=5
+
+# No Qt/video-decoder memory profile here (just a stdlib HTTP server +
+# Pillow JPEG encoding), so a much smaller cap than the kiosk service
+# suffices - see photo-slideshow.service for why that one is capped too.
+MemoryHigh=512M
+MemoryMax=768M
+
+[Install]
+WantedBy=default.target

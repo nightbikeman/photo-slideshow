@@ -1,0 +1,51 @@
+# Managed by Ansible (ansible/install_resize_service.yml) - do not edit by
+# hand, edit the playbook's variables instead and re-run it.
+
+[Unit]
+Description=Photo Slideshow Resize Service
+After=network.target
+
+[Service]
+Type=simple
+# Runs as its own unprivileged system account rather than whoever deployed
+# it - a network-facing service (trusted-LAN, no-auth) only needs read
+# access to resize_root (granted via ACL, not broad group/other
+# permissions - see install_resize_service.yml) and its own private
+# code/venv/cache directory, nothing else on this host.
+User={{ resize_service_user }}
+Group={{ resize_service_user }}
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory={{ photo_slideshow_dir }}
+ExecStart={{ photo_slideshow_dir }}/.venv/bin/python3 {{ photo_slideshow_dir }}/resize_main.py --root {{ resize_root }} --port {{ resize_port }}
+Restart=always
+RestartSec=5
+# Recycles the process daily regardless of health - defense-in-depth against
+# unbounded in-memory growth over a long uptime (e.g. InferenceService's/
+# ClassifyService's own per-label caches on the kiosk side never evict; this
+# process doesn't run those, but the same posture is cheap insurance here
+# too). Comfortably longer than any observed cold /index build (~5h for a
+# real ~57k-photo/~7k-video library), so this never interrupts one -
+# Restart=always (not just on-failure) so it actually restarts once
+# RuntimeMaxSec stops it, rather than sitting stopped as if it had failed.
+RuntimeMaxSec=1d
+
+# A cold /index build (indexer.py's build_index()) reads every photo/video
+# in the library - cgroup v2 counts the resulting page cache against
+# *this* cgroup's memory.current, not just its actual (anon) heap/stack
+# usage. Measured on a real ~57k-photo/~7k-video library: cgroup memory
+# climbed past 22GB (confirmed via memory.stat: almost all file-backed
+# page cache, real process RSS stayed under 1GB the whole time) - i.e. not
+# a leak, just cache for files it read, which the kernel can reclaim
+# freely under real system-wide pressure. A tight MemoryHigh doesn't know
+# that though - it throttles the cgroup to force reclaim, which (for a
+# large sequential scan like this) manifested as the build stalling to a
+# crawl well before actually needing that much real memory. No MemoryHigh
+# here for that reason; MemoryMax is a generous hard backstop against an
+# actual runaway leak, not a number this workload is expected to approach -
+# it restarts (Restart=always above) and resumes from indexer.py's own
+# on-disk cache (a fast, stat-based cache-hit, not a rescan) if it ever
+# is hit.
+MemoryMax=28G
+
+[Install]
+WantedBy=multi-user.target

@@ -8,3 +8,6 @@ qrcode>=7.4
 #   pillow-heif        - HEIC/HEIF photo support
 #   opencv-python-headless - video still-frame extraction (Live Photos / clips)
 #   pychromecast        - casting to a Chromecast with the 'c' key
+#
+# Also optional, but a system package rather than one installed via this
+# file - ffprobe (from ffmpeg) - video metadata in the 'i' overlay

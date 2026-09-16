@@ -17,12 +17,17 @@ from __future__ import annotations
 import io
 import queue
 import threading
+from typing import TYPE_CHECKING
 
 import requests
 from PIL import Image
 from PySide6.QtCore import QObject, Signal
 
+from .image_render import MAX_DIMENSION as RESIZE_SERVICE_MAX_DIMENSION
 from .indexer import PhotoEntry
+
+if TYPE_CHECKING:
+    from .resize_client import ResizeClient
 
 MAX_DIMENSION = 1600  # downscaled before upload - keeps well under the services' 8MB cap and fast over WiFi
 JPEG_QUALITY = 85
@@ -45,7 +50,9 @@ class InferenceResult:
         self.error = error
 
 
-def _encode_for_upload(path: str) -> tuple[bytes, float]:
+def _encode_for_upload(
+    entry: PhotoEntry, resize_client: "ResizeClient | None" = None
+) -> tuple[bytes, float]:
     """Re-encodes the image as a downscaled JPEG - the services' own test
     page uploads File objects straight from a browser, but originals here
     may be HEIC or larger than the 8MB request cap PIL/Qt already had to
@@ -59,11 +66,31 @@ def _encode_for_upload(path: str) -> tuple[bytes, float]:
     original file's raw dimensions, since `Image.open` here (unlike
     app.py's `load_pixmap`) never applies EXIF auto-orientation; callers
     that need raw-file-space coordinates must separately correct for
-    orientation using the indexed PhotoEntry.exif_orientation."""
+    orientation using the indexed PhotoEntry.exif_orientation.
+
+    When `resize_client` is given, this whole read+downscale is offloaded
+    to the resize service instead of reading the file here directly - it
+    downscales to its own MAX_DIMENSION (image_render.py's, not this
+    module's), so the returned scale factor is computed from the *indexed*
+    `entry.width`/`entry.height` rather than a dimension read back off the
+    (never independently re-measured) bytes. For a video this only actually
+    succeeds in remote-library mode (see build_identity_relative_path_map
+    in resize_client.py); any failure (including a video's still-frame
+    thumbnail being unresolvable outside that mode) falls back to reading
+    the file locally, same posture as render_captioned_image."""
+    if resize_client is not None:
+        try:
+            image_bytes = resize_client.render(entry, "", 0, correct_exif=False)
+            orig_max = max(entry.width or 0, entry.height or 0)
+            scale = 1.0 if orig_max <= RESIZE_SERVICE_MAX_DIMENSION else orig_max / RESIZE_SERVICE_MAX_DIMENSION
+            return image_bytes, scale
+        except Exception:
+            pass  # fall through to reading the file locally below
+
     last_exc: Exception | None = None
     for _ in range(2):
         try:
-            with Image.open(path) as img:
+            with Image.open(entry.display_source) as img:
                 img = img.convert("RGB")
                 scale = 1.0
                 if max(img.size) > MAX_DIMENSION:
@@ -81,13 +108,14 @@ def _encode_for_upload(path: str) -> tuple[bytes, float]:
 class InferenceService(QObject):
     resolved = Signal(str, object)  # entry.path, InferenceResult
 
-    def __init__(self, host: str, image_port: int, scene_port: int, parent=None):
+    def __init__(self, host: str, image_port: int, scene_port: int, resize_client: "ResizeClient | None" = None, parent=None):
         super().__init__(parent)
         self._image_url = f"http://{host}:{image_port}/analyze"
         self._scene_url = f"http://{host}:{scene_port}/classify"
+        self._resize_client = resize_client
         self._cache: dict[str, InferenceResult] = {}
         self._pending: set[str] = set()
-        self._queue: queue.Queue[tuple[str, str]] = queue.Queue()  # (entry.path, display_source)
+        self._queue: queue.Queue[PhotoEntry] = queue.Queue()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
@@ -100,7 +128,7 @@ class InferenceService(QObject):
             return self._cache[entry.path]
         if entry.path not in self._pending:
             self._pending.add(entry.path)
-            self._queue.put((entry.path, entry.display_source))
+            self._queue.put(entry)
         return None
 
     def stop(self):
@@ -109,18 +137,18 @@ class InferenceService(QObject):
     def _worker(self):
         while not self._stop.is_set():
             try:
-                path, display_source = self._queue.get(timeout=0.5)
+                entry = self._queue.get(timeout=0.5)
             except queue.Empty:
                 continue
 
-            result = self._analyze(display_source)
-            self._cache[path] = result
-            self._pending.discard(path)
-            self.resolved.emit(path, result)
+            result = self._analyze(entry)
+            self._cache[entry.path] = result
+            self._pending.discard(entry.path)
+            self.resolved.emit(entry.path, result)
 
-    def _analyze(self, display_source: str) -> InferenceResult:
+    def _analyze(self, entry: PhotoEntry) -> InferenceResult:
         try:
-            image_bytes, box_scale = _encode_for_upload(display_source)
+            image_bytes, box_scale = _encode_for_upload(entry, self._resize_client)
         except Exception as exc:
             return InferenceResult(error=f"couldn't read image: {exc}")
 

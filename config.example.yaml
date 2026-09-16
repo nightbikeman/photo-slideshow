@@ -69,6 +69,15 @@ exclude:
 # remote_control_enabled: true
 # remote_control_port: 8422
 
+# Port of the independent web viewer - a separate process/service
+# (web_main.py), not started by this app. Each visitor's browser gets its
+# own auto-advancing, independently shuffled slideshow over the same photo
+# library, and it keeps working even when this kiosk app isn't running.
+# This setting is only used here to build the QR code shown by the 'w'
+# key; run `python3 web_main.py` (or its systemd unit) separately to
+# actually serve it on this port.
+# web_viewer_port: 8423
+
 # Host/IP of a LAN box running the image-service (scene classification +
 # object/face detection) described in the README. When set, the 'i' overlay
 # adds a scene guess, detected objects, and detected/recognized faces for
@@ -83,6 +92,28 @@ exclude:
 # recognized face). Powers the 'f' key's word-filter picker and the mobile
 # remote's filter control; has no effect unless inference_host is set.
 # inference_classify_port: 8095
+
+# Host/IP of a LAN box running the standalone resize service (see
+# resize_main.py) - offloads the decode/resize/JPEG-encode work behind the
+# web viewer's photos and Chromecast casting to that box instead of doing
+# it locally. Worth setting when this machine's own disk access to the
+# photo library is slow (e.g. NFS) or its CPU is weak; any failure (host
+# unreachable, timeout) falls back to rendering locally, so this is purely
+# a speed optimization, never load-bearing. Unset (the default) always
+# renders locally, as before.
+# resize_host: 192.168.1.109
+# resize_port: 8424
+
+# Fetches the photo index from resize_host instead of scanning `dir`
+# locally - for a client with no (or only slow, e.g. NFS) local access to
+# the library at all. Requires resize_host to also be set; `dir` is then
+# unused. Unlike resize_host on its own (a pure speed optimization with a
+# local fallback), this IS load-bearing: with no local library to fall
+# back to, resize_host being unreachable means photos can't be rendered
+# until it's back (a clear placeholder is shown instead of crashing) -
+# though the last successfully-fetched index stays cached locally, so a
+# brief outage doesn't stop this from starting up and knowing its playlist.
+# remote_library: true
 
 # When a video's turn comes up in the shuffle, play this many seconds of it
 # live (silently, from a random start offset) instead of just showing its

@@ -56,10 +56,24 @@
     slideshow_chromecast_port: 8421
     slideshow_remote_control_enabled: true
     slideshow_remote_control_port: 8422
+    slideshow_web_viewer_port: 8423
     slideshow_inference_host: ""
     slideshow_inference_image_port: 8092
     slideshow_inference_scene_port: 8093
     slideshow_inference_classify_port: 8095
+    # Host running the standalone resize service (see install_resize_service.yml,
+    # ../resize_main.py) that this instance should offload photo decode/
+    # resize/JPEG-encode work to (web viewer photos + Chromecast casting),
+    # instead of doing it locally - worth setting when this machine's own
+    # disk access to the photo library is slow (e.g. NFS) or its CPU is
+    # weak. Empty disables it, rendering locally as before.
+    slideshow_resize_host: ""
+    slideshow_resize_port: 8424
+    # Fetches the photo index from slideshow_resize_host instead of scanning
+    # photo_dir locally - the rest of NFS elimination beyond just rendering
+    # (see slideshow_resize_host above). Requires slideshow_resize_host to
+    # also be set; photo_dir is then unused (not required as an -e override).
+    slideshow_remote_library: false
     # Disabled by default: on Raspberry Pi hardware, GStreamer's handling of
     # unsupported embedded metadata tracks (e.g. GoPro's 'meta/x-gst-fourcc-mebx'
     # GPS/telemetry track) can leave the V4L2 hardware decoder pipeline in a
@@ -87,6 +101,10 @@
         name:
           - python3
           - python3-pip
+          # provides ffprobe, used for the 'i' overlay's video metadata dump -
+          # header-only reads, so this is unrelated to video *playback* (Qt
+          # Multimedia/GStreamer, see slideshow_qt_media_backend below)
+          - ffmpeg-free
         state: present
       when: ansible_facts['os_family'] == "RedHat"
 
@@ -97,6 +115,10 @@
           - python3
           - python3-pip
           - python3-venv
+          # provides ffprobe, used for the 'i' overlay's video metadata dump -
+          # header-only reads, so this is unrelated to video *playback* (Qt
+          # Multimedia/GStreamer, see slideshow_qt_media_backend below)
+          - ffmpeg
         state: present
       when: ansible_facts['os_family'] == "Debian"
 
@@ -154,16 +176,29 @@
         mode: "0644"
       register: unit_file
 
+    - name: Install the web viewer's systemd user unit
+      ansible.builtin.template:
+        src: photo-slideshow-web.service.j2
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/photo-slideshow-web.service"
+        mode: "0644"
+      register: web_unit_file
+
     - name: Reload the systemd user daemon
       ansible.builtin.systemd:
         daemon_reload: true
         scope: user
-      when: unit_file.changed
+      when: unit_file.changed or web_unit_file.changed
 
-    - name: Determine whether the running service is now stale
+    - name: Determine whether the running kiosk service is now stale
       ansible.builtin.set_fact:
         photo_slideshow_needs_restart: >-
           {{ config_file.changed or unit_file.changed
+          or app_sync.changed | default(false) or app_clone.changed | default(false) }}
+
+    - name: Determine whether the running web viewer service is now stale
+      ansible.builtin.set_fact:
+        photo_slideshow_web_needs_restart: >-
+          {{ config_file.changed or web_unit_file.changed
           or app_sync.changed | default(false) or app_clone.changed | default(false) }}
 
     - name: Enable and start the photo-slideshow service
@@ -181,3 +216,19 @@
         state: restarted
         scope: user
       when: enable_service | bool and photo_slideshow_needs_restart
+
+    - name: Enable and start the web viewer service
+      ansible.builtin.systemd:
+        name: photo-slideshow-web.service
+        enabled: true
+        state: started
+        scope: user
+      when: enable_service | bool and not photo_slideshow_web_needs_restart
+
+    - name: Enable and restart the web viewer service (code, config, or unit changed)
+      ansible.builtin.systemd:
+        name: photo-slideshow-web.service
+        enabled: true
+        state: restarted
+        scope: user
+      when: enable_service | bool and photo_slideshow_web_needs_restart

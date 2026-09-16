@@ -5,15 +5,13 @@ the slideshow advances, so it's just as cheap as serving a JPEG."""
 
 from __future__ import annotations
 
-import io
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from PIL import Image, ImageDraw, ImageFont
 from PySide6.QtCore import QObject, Signal
 
 from .download_server import local_ip
-from .indexer import PhotoEntry
+from .image_render import CAPTION_FONT_SIZE, MAX_DIMENSION, render_captioned_image  # noqa: F401 - re-exported
 
 try:
     import pychromecast
@@ -21,39 +19,6 @@ try:
     _HAVE_PYCHROMECAST = True
 except ImportError:
     _HAVE_PYCHROMECAST = False
-
-MAX_DIMENSION = 1920  # the TV scales regardless; full-res transfer over WiFi just adds latency
-CAPTION_FONT_SIZE = 20  # 2x Pillow's ~10px default bitmap font
-
-
-def render_captioned_image(entry: PhotoEntry, caption: str, rotation: int = 0) -> bytes:
-    """Opens the entry's displayable image (a video's still frame, or the
-    photo itself), applies `rotation` degrees clockwise (matching the 'r'
-    key's local-display rotation), downscales it, and draws `caption` as a
-    semi-transparent bar across the bottom - baked into the pixels, since
-    the Chromecast is just displaying a static image file with no separate
-    overlay layer."""
-    with Image.open(entry.display_source) as img:
-        img = img.convert("RGB")
-        if rotation:
-            img = img.rotate(-rotation, expand=True)  # PIL rotates counterclockwise for positive angles
-        if max(img.size) > MAX_DIMENSION:
-            scale = MAX_DIMENSION / max(img.size)
-            img = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
-
-        if caption:
-            font = ImageFont.load_default(size=CAPTION_FONT_SIZE)
-            bar_height = max(40, img.height // 18, int(CAPTION_FONT_SIZE * 1.8))
-            overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
-            draw = ImageDraw.Draw(overlay)
-            draw.rectangle([0, img.height - bar_height, img.width, img.height], fill=(0, 0, 0, 140))
-            text_y = img.height - bar_height + (bar_height - CAPTION_FONT_SIZE) // 2
-            draw.text((16, text_y), caption, fill="white", font=font)
-            img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
-
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=85)
-        return buf.getvalue()
 
 
 class _CurrentImageServer(ThreadingHTTPServer):

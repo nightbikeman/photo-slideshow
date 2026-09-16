@@ -1,4 +1,5 @@
 import json
+import shutil
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -262,3 +263,85 @@ def test_video_duration_backfilled_when_missing_from_cache(tmp_photo_dir, tmp_pa
 
 def test_video_duration_missing_file_returns_none():
     assert indexer._video_duration(Path("/no/such/video.mp4")) is None
+
+
+# -- video metadata dump (ffprobe) ------------------------------------------
+
+_FFPROBE_JSON = json.dumps({
+    "format": {
+        "format_long_name": "QuickTime / MOV",
+        "duration": "12.345000",
+        "size": "2048000",
+        "bit_rate": "1327000",
+        "tags": {"creation_time": "2024-05-20T14:30:00.000000Z"},
+    },
+    "streams": [
+        {
+            "index": 0, "codec_type": "video", "codec_long_name": "H.264",
+            "width": 1920, "height": 1080, "r_frame_rate": "30000/1001",
+            "side_data_list": [{"rotation": -90}],
+        },
+        {
+            "index": 1, "codec_type": "audio", "codec_long_name": "AAC",
+            "sample_rate": "44100", "channels": 2,
+            "tags": {"language": "eng"},
+        },
+    ],
+})
+
+
+def test_read_video_metadata_dump_parses_ffprobe_output():
+    with patch("photo_slideshow.indexer.shutil.which", return_value="/usr/bin/ffprobe"), \
+         patch("photo_slideshow.indexer.subprocess.run") as mock_run:
+        mock_run.return_value.returncode = 0
+        mock_run.return_value.stdout = _FFPROBE_JSON
+
+        rows = dict(indexer.read_video_metadata_dump("/photos/clip.mov"))
+
+    assert rows["Container"] == "QuickTime / MOV"
+    assert rows["Duration"] == "12.3s"
+    assert rows["File size"] == "2.0 MB"
+    assert rows["Bit rate"] == "1327 kb/s"
+    assert rows["Format tag creation_time"] == "2024-05-20T14:30:00.000000Z"
+    assert rows["Video #0 codec"] == "H.264"
+    assert rows["Video #0 resolution"] == "1920x1080"
+    assert rows["Video #0 frame rate"] == "29.97 fps"
+    assert rows["Video #0 rotation"] == "-90°"
+    assert rows["Audio #1 codec"] == "AAC"
+    assert rows["Audio #1 sample rate"] == "44100 Hz"
+    assert rows["Audio #1 channels"] == "2"
+    assert rows["Audio #1 tag language"] == "eng"
+
+
+def test_read_video_metadata_dump_missing_ffprobe_returns_empty():
+    with patch("photo_slideshow.indexer.shutil.which", return_value=None):
+        assert indexer.read_video_metadata_dump("/photos/clip.mov") == []
+
+
+def test_read_video_metadata_dump_ffprobe_failure_returns_empty():
+    with patch("photo_slideshow.indexer.shutil.which", return_value="/usr/bin/ffprobe"), \
+         patch("photo_slideshow.indexer.subprocess.run") as mock_run:
+        mock_run.return_value.returncode = 1
+        mock_run.return_value.stdout = ""
+        assert indexer.read_video_metadata_dump("/photos/clip.mov") == []
+
+
+def test_read_video_metadata_dump_bad_json_returns_empty():
+    with patch("photo_slideshow.indexer.shutil.which", return_value="/usr/bin/ffprobe"), \
+         patch("photo_slideshow.indexer.subprocess.run") as mock_run:
+        mock_run.return_value.returncode = 0
+        mock_run.return_value.stdout = "not json"
+        assert indexer.read_video_metadata_dump("/photos/clip.mov") == []
+
+
+@pytest.mark.skipif(not HAVE_CV2, reason="opencv-python-headless not installed")
+@pytest.mark.skipif(shutil.which("ffprobe") is None, reason="ffprobe not installed")
+def test_read_video_metadata_dump_against_real_ffprobe(tmp_photo_dir):
+    """End-to-end sanity check against a real ffprobe binary, skipped where
+    one isn't installed (see the optional-dependencies note in README.md)."""
+    video_path = tmp_photo_dir / "clip.mp4"
+    _write_video(video_path, num_frames=20, fps=10)
+
+    rows = dict(indexer.read_video_metadata_dump(str(video_path)))
+    assert any("codec" in name.lower() for name in rows)
+    assert rows.get("Video #0 resolution")

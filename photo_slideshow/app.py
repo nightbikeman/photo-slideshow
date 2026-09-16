@@ -10,7 +10,7 @@ from datetime import datetime, time as dt_time
 from pathlib import Path
 
 import qrcode
-from PIL import Image, ImageOps
+from PIL import Image
 from PySide6.QtCore import (
     QEasingCurve, QEvent, QObject, QPropertyAnimation, QRectF, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal,
 )
@@ -20,11 +20,20 @@ from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMess
 from .chromecast import CastSession, render_captioned_image
 from .chromecast import _HAVE_PYCHROMECAST as HAVE_PYCHROMECAST
 from .classify import ClassifyService, Suggestion
-from .download_server import DownloadServer
+from .download_server import DownloadServer, local_ip
 from .geocode import Geocoder, cache_key
-from .indexer import PhotoEntry, read_exif_dump
+from .image_render import _EXIF_ORIENTATION_ROTATION, render_error_placeholder
+from .indexer import (
+    PhotoEntry,
+    Playlist,
+    build_relative_index,
+    format_date as _format_date,
+    read_exif_dump,
+    read_video_metadata_dump,
+)
 from .inference import InferenceResult, InferenceService
 from .remote_control import RemoteControlServer
+from .resize_client import ResizeClient, build_identity_relative_path_map
 
 PRELOAD_CACHE_SIZE = 4
 FILTER_PAGE_ROWS = 15  # rows shown per page in the 'f' picker; PgUp/PgDn and paging both step by this
@@ -42,11 +51,13 @@ HELP_TEXT = """Keyboard shortcuts
 ←          previous photo
 Space / p  pause / resume
 r          rotate current photo 90° clockwise
-i          toggle photo info (EXIF + scene/face detection + QR download code)
+i          toggle photo info (EXIF/video metadata + scene/face detection + QR download code)
 f          filter photos by scene/object/face keyword and/or location
            (in the picker: Space checks/unchecks several, Enter applies them)
 v          highlight and label faces on the current photo (needs --inference-host)
 c          cast current photo to Chromecast
+w          show/hide a QR code linking to the independent web viewer
+           (a separate browsable slideshow, see web_main.py)
 h          toggle this help
 Esc / q    quit (asks to confirm)
 
@@ -58,33 +69,6 @@ def _display_path(entry: PhotoEntry) -> str:
     return entry.display_source
 
 
-def _format_date(entry: PhotoEntry) -> str:
-    """Human-readable date, with a trailing '*' when it's a guess (file
-    mtime, because neither Takeout JSON nor EXIF had a real date)."""
-    if not entry.taken_dt:
-        return ""
-    date_str = f"{entry.taken_dt.strftime('%B')} {entry.taken_dt.day}, {entry.taken_dt.year}"
-    return f"{date_str}*" if entry.date_is_guess else date_str
-
-
-def _build_relative_index(entries: list[PhotoEntry], photo_root: Path | None) -> dict[str, PhotoEntry]:
-    """Maps each entry's path, relative to `photo_root`, back to the entry
-    itself - used to translate the classification service's relative
-    photo paths into local PhotoEntry objects when applying a filter.
-    Precomputed once (not per filter) since popular categories can match
-    tens of thousands of entries. Empty when `photo_root` is unset (e.g.
-    in tests that don't exercise the 'f' filter)."""
-    if photo_root is None:
-        return {}
-    index: dict[str, PhotoEntry] = {}
-    for entry in entries:
-        try:
-            index[str(Path(entry.path).relative_to(photo_root))] = entry
-        except ValueError:
-            pass  # shouldn't happen - the indexer always walks under photo_root - defensive only
-    return index
-
-
 def pil_to_qpixmap(img: Image.Image) -> QPixmap:
     """Converts a Pillow image to a QPixmap via raw RGB bytes."""
     img = img.convert("RGB")
@@ -93,19 +77,40 @@ def pil_to_qpixmap(img: Image.Image) -> QPixmap:
     return QPixmap.fromImage(qimage.copy())  # copy(): QImage doesn't own `data`, which goes out of scope on return
 
 
-def load_pixmap(path: str) -> QPixmap | None:
-    """Loads an image file as a QPixmap, auto-rotating per EXIF orientation.
-    Plain `QPixmap(path)` does NOT do this - Qt only applies EXIF
-    orientation if explicitly asked via QImageReader.setAutoTransform, so
-    that's used here instead (portrait photos taken with the camera turned
-    sideways would otherwise render sideways). Falls back to Pillow (needed
-    for formats like HEIC that Qt can't decode on its own) and retries once
-    on failure - observed intermittent single-shot decode failures for HEIC
-    under real usage (not reproducible in isolation or under deliberate
-    concurrency stress, so likely a transient hiccup in the underlying
-    libheif binding) that succeeded on a bare retry."""
+def load_pixmap(
+    path: str, entry: PhotoEntry | None = None, resize_client: "ResizeClient | None" = None
+) -> QPixmap | None:
+    """Loads an image file as a raw (not EXIF-rotated) QPixmap - EXIF
+    orientation and the manual 'r'-key rotation are both applied later, in
+    _apply_pixmap, combined into one QTransform exactly like the face
+    overlay already does (_render_faces) - so it doesn't matter here
+    whether the pixmap came from a local decode or the branch below.
+
+    When `entry`/`resize_client` are given, fetches the already-decoded/
+    downscaled frame from the resize service first - offloads slow local
+    disk/CPU work (e.g. NFS + a weak CPU) to a beefier LAN box. Any failure
+    (network, service down, no relative-path mapping - e.g. a video outside
+    remote-library mode, whose still-frame thumbnail is a machine-local
+    cache file the resize service can't resolve) falls through to the local
+    decode below, same posture as this project's other optional LAN
+    services.
+
+    The local decode falls back to Pillow (needed for formats like HEIC
+    that Qt can't decode on its own) and retries once on failure - observed
+    intermittent single-shot decode failures for HEIC under real usage (not
+    reproducible in isolation or under deliberate concurrency stress, so
+    likely a transient hiccup in the underlying libheif binding) that
+    succeeded on a bare retry."""
+    if resize_client is not None and entry is not None:
+        try:
+            data = resize_client.render(entry, "", 0, correct_exif=False)
+            pixmap = QPixmap()
+            if pixmap.loadFromData(data):
+                return pixmap
+        except Exception:
+            pass  # fall through to the local decode below
+
     reader = QImageReader(path)
-    reader.setAutoTransform(True)
     image = reader.read()
     if not image.isNull():
         return QPixmap.fromImage(image)
@@ -114,7 +119,7 @@ def load_pixmap(path: str) -> QPixmap | None:
     for _ in range(2):
         try:
             with Image.open(path) as img:
-                return pil_to_qpixmap(ImageOps.exif_transpose(img))
+                return pil_to_qpixmap(img.convert("RGB"))
         except Exception as exc:
             last_exc = exc
     print(f"load_pixmap: giving up on {path!r} after retry: {last_exc!r}", file=sys.stderr)
@@ -126,24 +131,18 @@ class _PreloadSignal(QObject):
 
 
 class _PreloadTask(QRunnable):
-    def __init__(self, path: str, signal: _PreloadSignal):
+    def __init__(
+        self, path: str, signal: _PreloadSignal, entry: PhotoEntry | None = None,
+        resize_client: "ResizeClient | None" = None,
+    ):
         super().__init__()
         self._path = path
         self._signal = signal
+        self._entry = entry
+        self._resize_client = resize_client
 
     def run(self):
-        self._signal.done.emit(self._path, load_pixmap(self._path))
-
-
-# Maps a raw EXIF orientation tag to the clockwise rotation (in the same
-# 0/90/180/270 vocabulary as the manual r-key rotation) needed to correct
-# it - i.e. what `load_pixmap`'s QImageReader.setAutoTransform(True)
-# already does for on-screen display, but inference.py's face/object
-# detection boxes never get (see its module docstring), so the face
-# overlay must apply it itself. Orientations 2/4/5/7 (mirrored) aren't
-# representable as a pure rotation and are treated as "no correction" -
-# rare in practice (camera/phone photos essentially never produce them).
-_EXIF_ORIENTATION_ROTATION = {1: 0, 3: 180, 6: 90, 8: 270}
+        self._signal.done.emit(self._path, load_pixmap(self._path, self._entry, self._resize_client))
 
 
 def _rotate_point(x: float, y: float, w: float, h: float, rotation: int) -> tuple[float, float]:
@@ -230,40 +229,6 @@ class _FaceOverlay(QWidget):
             painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, text)
 
 
-class Playlist:
-    """Random order over a fixed set of entries. Reshuffles once exhausted,
-    swapping to avoid repeating the same photo back-to-back across the
-    reshuffle boundary."""
-
-    def __init__(self, entries: list[PhotoEntry]):
-        self._entries = entries
-        self._order: list[PhotoEntry] = []
-        self._pos = -1
-        self._reshuffle()
-
-    def _reshuffle(self):
-        last = self._order[-1] if self._order else None
-        new_order = self._entries[:]
-        random.shuffle(new_order)
-        if last is not None and new_order and new_order[0] is last and len(new_order) > 1:
-            new_order[0], new_order[1] = new_order[1], new_order[0]
-        self._order = new_order
-        self._pos = -1
-
-    def next(self) -> PhotoEntry:
-        self._pos += 1
-        if self._pos >= len(self._order):
-            self._reshuffle()
-            self._pos = 0
-        return self._order[self._pos]
-
-    def peek_next(self) -> PhotoEntry:
-        peek_pos = self._pos + 1
-        if peek_pos >= len(self._order):
-            return self._order[0]
-        return self._order[peek_pos]
-
-
 class SlideshowWindow(QWidget):
     def __init__(
         self,
@@ -281,10 +246,13 @@ class SlideshowWindow(QWidget):
         chromecast_port: int = 8421,
         remote_control_enabled: bool = True,
         remote_control_port: int = 8422,
+        web_viewer_port: int = 8423,
         inference_host: str | None = None,
         inference_image_port: int = 8092,
         inference_scene_port: int = 8093,
         inference_classify_port: int = 8095,
+        resize_host: str | None = None,
+        resize_port: int = 8424,
         video_burst_seconds: float = 5.0,
         video_burst_exclude_category: list[str] | None = None,
     ):
@@ -301,6 +269,7 @@ class SlideshowWindow(QWidget):
         self.active_hours = active_hours
         self.blanked = False
         self.download_ttl = download_ttl
+        self.web_viewer_port = web_viewer_port
 
         self.download_server: DownloadServer | None = None
         if download_enabled:
@@ -330,8 +299,13 @@ class SlideshowWindow(QWidget):
 
         self.all_entries = entries
         self.photo_root = photo_root
-        self._entries_by_relative_path = _build_relative_index(entries, photo_root)
-        self._relative_path_by_path = {entry.path: rel for rel, entry in self._entries_by_relative_path.items()}
+        self._entries_by_relative_path = build_relative_index(entries, photo_root)
+        self._relative_path_by_path = (
+            {entry.path: rel for rel, entry in self._entries_by_relative_path.items()}
+            if photo_root is not None
+            else build_identity_relative_path_map(entries)
+        )
+        self.resize_client = ResizeClient(resize_host, resize_port, self._relative_path_by_path) if resize_host else None
         self.playlist = Playlist(entries)
         self.history: list[PhotoEntry] = []
         self.hist_pos = -1
@@ -344,7 +318,9 @@ class SlideshowWindow(QWidget):
 
         self.inference: InferenceService | None = None
         if inference_host:
-            self.inference = InferenceService(inference_host, inference_image_port, inference_scene_port)
+            self.inference = InferenceService(
+                inference_host, inference_image_port, inference_scene_port, resize_client=self.resize_client
+            )
             self.inference.resolved.connect(self._on_inference_resolved)
 
         self.active_filter: list[Suggestion] | None = None  # None = no filter; a non-empty list = union of these
@@ -440,6 +416,17 @@ class SlideshowWindow(QWidget):
             "padding: 4px 8px; font-size: 11px; border-radius: 4px;"
         )
         self.remote_qr_caption.hide()
+
+        self.web_qr_visible = False
+        self.web_qr_label = QLabel(self)
+        self.web_qr_label.setStyleSheet("background-color: rgba(0, 0, 0, 160); padding: 8px; border-radius: 6px;")
+        self.web_qr_label.hide()
+        self.web_qr_caption = QLabel("Scan to browse photos on your phone", self)
+        self.web_qr_caption.setStyleSheet(
+            "color: white; background-color: rgba(0, 0, 0, 160); "
+            "padding: 4px 8px; font-size: 11px; border-radius: 4px;"
+        )
+        self.web_qr_caption.hide()
 
         self.help_visible = False
         self.help_label = QLabel(HELP_TEXT, self)
@@ -662,6 +649,26 @@ class SlideshowWindow(QWidget):
         self.remote_qr_label.hide()
         self.remote_qr_caption.hide()
 
+    def toggle_web_qr(self):
+        """Shows/hides a QR code linking to the independent web viewer -
+        a separate process/service (web_main.py), not something this
+        window starts or knows the state of, so there's nothing here to
+        check for availability like _show_remote_qr does."""
+        self.web_qr_visible = not self.web_qr_visible
+        if self.web_qr_visible:
+            qr_img = qrcode.make(f"http://{local_ip()}:{self.web_viewer_port}/").convert("RGB")
+            pixmap = pil_to_qpixmap(qr_img).scaled(
+                140, 140, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            self.web_qr_label.setPixmap(pixmap)
+            self.web_qr_label.adjustSize()
+            self.web_qr_label.show()
+            self.web_qr_caption.show()
+            self._position_web_qr()
+        else:
+            self.web_qr_label.hide()
+            self.web_qr_caption.hide()
+
     def _on_remote_command(self, action: str):
         {
             "next": self.next_photo,
@@ -693,7 +700,13 @@ class SlideshowWindow(QWidget):
         place = self.geocoder.lookup(entry.lat, entry.lon) if entry.lat is not None and entry.lon is not None else None
         caption = "  ·  ".join(p for p in (place, date_str) if p)
         rotation = self.rotation_by_path.get(entry.path, 0)
-        self.cast_session.push(render_captioned_image(entry, caption, rotation))
+        try:
+            image_bytes = render_captioned_image(entry, caption, rotation, resize_client=self.resize_client)
+        except Exception:
+            # Only reachable in remote-library mode with the resize service
+            # unreachable - there's no local file left to fall back to.
+            image_bytes = render_error_placeholder("Photo unavailable - resize service unreachable")
+        self.cast_session.push(image_bytes)
 
     def toggle_help(self):
         self.help_visible = not self.help_visible
@@ -1076,7 +1089,7 @@ class SlideshowWindow(QWidget):
                 # and back, which just gives the preload time to finish.
                 self._show_loading_placeholder()
             else:
-                pixmap = load_pixmap(display_path)
+                pixmap = load_pixmap(display_path, entry, self.resize_client)
                 self._pixmap_cache[display_path] = pixmap
                 self._apply_pixmap(pixmap)
         else:
@@ -1085,6 +1098,7 @@ class SlideshowWindow(QWidget):
         self.video_badge.setVisible(entry.is_video)
         if entry.is_video:
             self._position_video_badge()
+        self._position_web_qr()  # the video badge it stacks above may have just appeared/disappeared
         if self.exif_visible:
             self._update_exif_panel()
         if self.face_overlay_visible:
@@ -1116,7 +1130,12 @@ class SlideshowWindow(QWidget):
             self.image_label.setStyleSheet("color: gray; font-size: 20px;")
             return
         current = getattr(self, "current_entry", None)
-        rotation = self.rotation_by_path.get(current.path, 0) if current else 0
+        rotation = 0
+        if current is not None:
+            rotation = (
+                _EXIF_ORIENTATION_ROTATION.get(current.exif_orientation, 0)
+                + self.rotation_by_path.get(current.path, 0)
+            ) % 360
         if rotation:
             pixmap = pixmap.transformed(QTransform().rotate(rotation))
         scaled = pixmap.scaled(
@@ -1236,15 +1255,15 @@ class SlideshowWindow(QWidget):
         else:
             lines.append("GPS: none")
         if entry.is_video:
-            lines.append("Video: still frame shown, EXIF not applicable")
+            lines.append("Video: still frame shown, EXIF not applicable - see video metadata below")
 
         if self.inference is not None:
             lines.append("")
             lines.extend(self._inference_lines(entry))
 
         lines.append("")
-        lines.append("EXIF tags:")
-        exif_rows = [] if entry.is_video else read_exif_dump(entry.path)
+        lines.append("Video metadata:" if entry.is_video else "EXIF tags:")
+        exif_rows = self._get_metadata_dump(entry)
         if exif_rows:
             for name, value in sorted(exif_rows):
                 lines.append(f"  {name}: {value}")
@@ -1253,6 +1272,21 @@ class SlideshowWindow(QWidget):
 
         self.exif_content.setText("\n".join(lines))
         self._update_download_qr(entry)
+
+    def _get_metadata_dump(self, entry: PhotoEntry) -> list[tuple[str, str]]:
+        """EXIF tags (photos) or container/stream metadata (videos) for the
+        'i' overlay - tries the resize service first when configured (it
+        may have fast local disk access to a file this machine can only
+        reach slowly, e.g. over NFS), falling back to reading the file
+        directly on any failure, same posture as rendering."""
+        if self.resize_client is not None:
+            try:
+                if entry.is_video:
+                    return self.resize_client.get_video_metadata(entry)
+                return self.resize_client.get_exif(entry)
+            except Exception:
+                pass
+        return read_video_metadata_dump(entry.path) if entry.is_video else read_exif_dump(entry.path)
 
     def _inference_lines(self, entry: PhotoEntry) -> list[str]:
         """Scene/object/face detection lines for the EXIF overlay, from the
@@ -1309,7 +1343,7 @@ class SlideshowWindow(QWidget):
         if display_path in self._pixmap_cache or display_path in self._inflight_preloads:
             return
         self._inflight_preloads.add(display_path)
-        self.thread_pool.start(_PreloadTask(display_path, self._preload_signal))
+        self.thread_pool.start(_PreloadTask(display_path, self._preload_signal, entry, self.resize_client))
 
     def _on_preloaded(self, path: str, pixmap: QPixmap | None):
         self._inflight_preloads.discard(path)
@@ -1342,6 +1376,7 @@ class SlideshowWindow(QWidget):
         self._position_filter_panel()
         self._position_cast_badge()
         self._position_remote_qr()
+        self._position_web_qr()
         self._position_help()
 
     def _position_help(self):
@@ -1394,6 +1429,18 @@ class SlideshowWindow(QWidget):
             self.height() - self.video_badge.height() - margin,
         )
         self.video_badge.raise_()
+
+    def _position_web_qr(self):
+        margin = 24
+        self.web_qr_label.adjustSize()
+        self.web_qr_caption.adjustSize()
+        bottom_offset = margin + (self.video_badge.height() + 8 if self.video_badge.isVisible() else 0)
+        block_height = self.web_qr_label.height() + 4 + self.web_qr_caption.height()
+        top = self.height() - bottom_offset - block_height
+        self.web_qr_label.move(self.width() - self.web_qr_label.width() - margin, top)
+        self.web_qr_label.raise_()
+        self.web_qr_caption.move(self.width() - self.web_qr_caption.width() - margin, top + self.web_qr_label.height() + 4)
+        self.web_qr_caption.raise_()
 
     def _position_face_overlay(self):
         pixmap = self.image_label.pixmap()
@@ -1475,6 +1522,8 @@ class SlideshowWindow(QWidget):
             self.toggle_filter_picker()
         elif key == Qt.Key.Key_V:
             self.toggle_faces()
+        elif key == Qt.Key.Key_W:
+            self.toggle_web_qr()
         elif self.filter_picker_visible and key == Qt.Key.Key_Up:
             self._move_filter_cursor(-1)
         elif self.filter_picker_visible and key == Qt.Key.Key_Down:

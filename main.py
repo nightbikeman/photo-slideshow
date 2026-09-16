@@ -26,6 +26,8 @@ from PySide6.QtWidgets import QApplication
 from photo_slideshow.app import SlideshowWindow
 from photo_slideshow.config import load_config, resolve_settings
 from photo_slideshow.indexer import build_index, filter_by_min_size, thin_bursts
+from photo_slideshow.library import load_remote_entries
+from photo_slideshow.resize_client import ResizeClient
 
 BASE_USER_AGENT = "photo-slideshow-app/1.0 (+local personal use)"
 
@@ -33,7 +35,15 @@ BASE_USER_AGENT = "photo-slideshow-app/1.0 (+local personal use)"
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", type=str, default=None, help="Path to a YAML config file (default: ~/.config/photo-slideshow/config.yaml if present).")
-    p.add_argument("--dir", default=None, help="Folder to scan for photos (recursively). Required, via CLI or config file.")
+    p.add_argument("--dir", default=None, help="Folder to scan for photos (recursively). Required, via CLI or config file, unless --remote-library is set.")
+    p.add_argument(
+        "--remote-library",
+        action="store_true",
+        default=None,
+        help="Fetch the photo index from --resize-host instead of scanning --dir locally - for a client with no "
+        "(or only slow, e.g. NFS) local access to the library. Requires --resize-host. --dir is not needed in "
+        "this mode.",
+    )
     p.add_argument("--interval", type=float, default=None, help="Seconds each photo is shown (default: 8).")
     p.add_argument("--fade-ms", type=int, default=None, help="Crossfade duration in ms, 0 to disable (default: 600).")
     p.add_argument("--cache-dir", default=None, help="Where to cache the photo index and geocode results.")
@@ -113,6 +123,13 @@ def parse_args() -> argparse.Namespace:
         help="Port for the mobile web remote control page (default: 8422).",
     )
     p.add_argument(
+        "--web-viewer-port",
+        type=int,
+        default=None,
+        help="Port the independent web viewer (a separate process, see web_main.py) runs on - used here only to "
+        "build the QR code shown by the 'w' key (default: 8423).",
+    )
+    p.add_argument(
         "--inference-host",
         default=None,
         help="Host/IP of a LAN box running the image-service (scene classification + object/face detection) "
@@ -135,6 +152,20 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         help="Port of the category/keyword-filter service's endpoints on --inference-host, used by the 'f' filter picker (default: 8095).",
+    )
+    p.add_argument(
+        "--resize-host",
+        default=None,
+        help="Host/IP of a LAN box running the resize service (see resize_main.py) to offload photo "
+        "decode/resize/JPEG-encode work to (used for casting - see --chromecast-name) - handy when this "
+        "machine's own disk access to the photo library is slow (e.g. NFS) or its CPU is weak. Unset renders "
+        "locally, as before.",
+    )
+    p.add_argument(
+        "--resize-port",
+        type=int,
+        default=None,
+        help="Port of the resize service on --resize-host (default: 8424).",
     )
     p.add_argument(
         "--video-burst-seconds",
@@ -171,28 +202,45 @@ def main():
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    root = settings.dir
-    if not root.is_dir():
-        print(f"error: {root} is not a directory", file=sys.stderr)
-        sys.exit(1)
-
     settings.cache_dir.mkdir(parents=True, exist_ok=True)
-    index_key = hashlib.sha1(str(root.resolve()).encode()).hexdigest()[:16]
-    index_cache_path = settings.cache_dir / f"index-{index_key}.json"
     geocode_cache_path = settings.cache_dir / "geocode-cache.json"
+    library_label = "the remote library"
 
-    entries = build_index(
-        root,
-        index_cache_path,
-        rebuild=settings.rebuild_index,
-        progress_cb=progress_printer,
-        exclude_patterns=settings.exclude,
-        thumb_cache_dir=settings.cache_dir / "thumbs",
-    )
-    print()
+    if settings.remote_library:
+        root = None
+        if not settings.resize_host:
+            print("error: remote_library requires resize_host (or --resize-host) to be set too", file=sys.stderr)
+            sys.exit(1)
+        index_key = hashlib.sha1(f"{settings.resize_host}:{settings.resize_port}".encode()).hexdigest()[:16]
+        index_cache_path = settings.cache_dir / f"index-{index_key}.json"
+        # relative_path_by_path is unused for this call - get_index()/rebuild_index()
+        # don't touch /render at all - so an empty map is fine here.
+        resize_client = ResizeClient(settings.resize_host, settings.resize_port, {})
+        try:
+            entries = load_remote_entries(resize_client, index_cache_path, rebuild=settings.rebuild_index)
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        root = settings.dir
+        library_label = str(root)
+        if not root.is_dir():
+            print(f"error: {root} is not a directory", file=sys.stderr)
+            sys.exit(1)
+        index_key = hashlib.sha1(str(root.resolve()).encode()).hexdigest()[:16]
+        index_cache_path = settings.cache_dir / f"index-{index_key}.json"
+        entries = build_index(
+            root,
+            index_cache_path,
+            rebuild=settings.rebuild_index,
+            progress_cb=progress_printer,
+            exclude_patterns=settings.exclude,
+            thumb_cache_dir=settings.cache_dir / "thumbs",
+        )
+        print()
 
     if not entries:
-        print(f"error: no photos found under {root}", file=sys.stderr)
+        print(f"error: no photos found under {library_label}", file=sys.stderr)
         sys.exit(1)
 
     before = len(entries)
@@ -202,7 +250,7 @@ def main():
         print(f"Skipping {skipped} photo(s) smaller than {settings.min_size}px on their shortest side.")
 
     if not entries:
-        print(f"error: no photos at least {settings.min_size}px found under {root}", file=sys.stderr)
+        print(f"error: no photos at least {settings.min_size}px found under {library_label}", file=sys.stderr)
         sys.exit(1)
 
     before = len(entries)
@@ -242,10 +290,13 @@ def main():
         chromecast_port=settings.chromecast_port,
         remote_control_enabled=settings.remote_control_enabled,
         remote_control_port=settings.remote_control_port,
+        web_viewer_port=settings.web_viewer_port,
         inference_host=settings.inference_host,
         inference_image_port=settings.inference_image_port,
         inference_scene_port=settings.inference_scene_port,
         inference_classify_port=settings.inference_classify_port,
+        resize_host=settings.resize_host,
+        resize_port=settings.resize_port,
         video_burst_seconds=settings.video_burst_seconds,
         video_burst_exclude_category=video_burst_exclude_category,
     )

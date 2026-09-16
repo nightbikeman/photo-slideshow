@@ -42,7 +42,8 @@ def parse_active_hours(spec: str | None) -> tuple[time, time] | None:
 
 @dataclass
 class Settings:
-    dir: Path
+    dir: Path | None = None
+    remote_library: bool = False
     interval: float = 8.0
     fade_ms: int = 600
     cache_dir: Path = field(default_factory=lambda: DEFAULT_CACHE_DIR)
@@ -59,10 +60,13 @@ class Settings:
     chromecast_port: int = 8421
     remote_control_enabled: bool = True
     remote_control_port: int = 8422
+    web_viewer_port: int = 8423
     inference_host: str | None = None
     inference_image_port: int = 8092
     inference_scene_port: int = 8093
     inference_classify_port: int = 8095
+    resize_host: str | None = None
+    resize_port: int = 8424
     video_burst_seconds: float = 5.0
     video_burst_exclude_category: list[str] = field(default_factory=list)
 
@@ -76,9 +80,13 @@ def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
             return config[name]
         return default
 
+    remote_library = bool(pick("remote_library", False))
     photo_dir = pick("dir", None)
-    if photo_dir is None:
-        raise ValueError("no photo directory given: pass --dir or set 'dir' in the config file")
+    if photo_dir is None and not remote_library:
+        raise ValueError(
+            "no photo directory given: pass --dir or set 'dir' in the config file "
+            "(or set remote_library: true to fetch the library from --resize-host instead)"
+        )
 
     exclude = list(config.get("exclude") or []) + list(args.exclude or [])
     video_burst_exclude_category = list(config.get("video_burst_exclude_category") or []) + list(
@@ -88,7 +96,8 @@ def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
     active_hours_spec = pick("active_hours", None)
 
     return Settings(
-        dir=Path(photo_dir).expanduser(),
+        dir=Path(photo_dir).expanduser() if photo_dir else None,
+        remote_library=remote_library,
         interval=float(pick("interval", 8.0)),
         fade_ms=int(pick("fade_ms", 600)),
         cache_dir=Path(pick("cache_dir", DEFAULT_CACHE_DIR)).expanduser(),
@@ -105,10 +114,13 @@ def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
         chromecast_port=int(pick("chromecast_port", 8421)),
         remote_control_enabled=bool(pick("remote_control_enabled", True)),
         remote_control_port=int(pick("remote_control_port", 8422)),
+        web_viewer_port=int(pick("web_viewer_port", 8423)),
         inference_host=pick("inference_host", None),
         inference_image_port=int(pick("inference_image_port", 8092)),
         inference_scene_port=int(pick("inference_scene_port", 8093)),
         inference_classify_port=int(pick("inference_classify_port", 8095)),
+        resize_host=pick("resize_host", None),
+        resize_port=int(pick("resize_port", 8424)),
         video_burst_seconds=float(pick("video_burst_seconds", 5.0)),
         video_burst_exclude_category=video_burst_exclude_category,
     )

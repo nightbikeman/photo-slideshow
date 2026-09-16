@@ -22,6 +22,20 @@ def cache_key(lat: float, lon: float) -> str:
     return f"{round(lat, ROUND_DP)},{round(lon, ROUND_DP)}"
 
 
+def load_cache(cache_path: Path) -> dict[str, str]:
+    """Reads the on-disk geocode cache read-only, for a process that wants
+    already-resolved place names without performing any live lookups of its
+    own - avoids doubling Nominatim traffic and avoids two processes
+    writing the same cache file concurrently. A missing file just yields
+    an empty cache, not an error."""
+    if not cache_path.is_file():
+        return {}
+    try:
+        return json.loads(cache_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
 def _place_name(address: dict) -> str:
     locality = next(
         (address[k] for k in ("city", "town", "village", "hamlet", "municipality", "county") if k in address),

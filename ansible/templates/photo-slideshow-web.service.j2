@@ -1,0 +1,24 @@
+# Managed by Ansible (ansible/install.yml) - do not edit by hand. All the
+# actual settings (photo dir, interval, port, etc.) live in
+# ~/.config/photo-slideshow/config.yaml, not here, so this file never needs
+# to change once installed.
+
+[Unit]
+Description=Photo Slideshow Web Viewer
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory={{ photo_slideshow_dir }}
+ExecStart={{ photo_slideshow_dir }}/.venv/bin/python3 {{ photo_slideshow_dir }}/web_main.py
+Restart=on-failure
+RestartSec=5
+
+# No Qt/video-decoder memory profile here (just a stdlib HTTP server +
+# Pillow JPEG encoding), so a much smaller cap than the kiosk service
+# suffices - see photo-slideshow.service.j2 for why that one is capped too.
+MemoryHigh=512M
+MemoryMax=768M
+
+[Install]
+WantedBy=default.target

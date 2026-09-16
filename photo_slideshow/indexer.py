@@ -8,6 +8,9 @@ import fnmatch
 import hashlib
 import json
 import os
+import random
+import shutil
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
@@ -61,6 +64,68 @@ class PhotoEntry:
         return self.display_path or self.path
 
 
+class Playlist:
+    """Random order over a fixed set of entries. Reshuffles once exhausted,
+    swapping to avoid repeating the same photo back-to-back across the
+    reshuffle boundary."""
+
+    def __init__(self, entries: list[PhotoEntry]):
+        self._entries = entries
+        self._order: list[PhotoEntry] = []
+        self._pos = -1
+        self._reshuffle()
+
+    def _reshuffle(self):
+        last = self._order[-1] if self._order else None
+        new_order = self._entries[:]
+        random.shuffle(new_order)
+        if last is not None and new_order and new_order[0] is last and len(new_order) > 1:
+            new_order[0], new_order[1] = new_order[1], new_order[0]
+        self._order = new_order
+        self._pos = -1
+
+    def next(self) -> PhotoEntry:
+        self._pos += 1
+        if self._pos >= len(self._order):
+            self._reshuffle()
+            self._pos = 0
+        return self._order[self._pos]
+
+    def peek_next(self) -> PhotoEntry:
+        peek_pos = self._pos + 1
+        if peek_pos >= len(self._order):
+            return self._order[0]
+        return self._order[peek_pos]
+
+
+def build_relative_index(entries: list[PhotoEntry], root: Path | None) -> dict[str, PhotoEntry]:
+    """Maps each entry's path, relative to `root`, back to the entry
+    itself - used to translate an external service's relative photo paths
+    (e.g. the classification service's /photos results) into local
+    PhotoEntry objects when applying a category filter. Precomputed once
+    (not per filter) since popular categories can match tens of thousands
+    of entries. Empty when `root` is unset (e.g. in tests that don't
+    exercise the filter)."""
+    if root is None:
+        return {}
+    index: dict[str, PhotoEntry] = {}
+    for entry in entries:
+        try:
+            index[str(Path(entry.path).relative_to(root))] = entry
+        except ValueError:
+            pass  # shouldn't happen - the indexer always walks under root - defensive only
+    return index
+
+
+def format_date(entry: PhotoEntry) -> str:
+    """Human-readable date, with a trailing '*' when it's a guess (file
+    mtime, because neither Takeout JSON nor EXIF had a real date)."""
+    if not entry.taken_dt:
+        return ""
+    date_str = f"{entry.taken_dt.strftime('%B')} {entry.taken_dt.day}, {entry.taken_dt.year}"
+    return f"{date_str}*" if entry.date_is_guess else date_str
+
+
 def _rational_to_deg(value) -> float:
     d, m, s = value
     return float(d) + float(m) / 60.0 + float(s) / 3600.0
@@ -81,13 +146,15 @@ def _image_dimensions(path: Path) -> tuple[int | None, int | None]:
         return None, None
 
 
-def _exif_orientation(path: Path) -> int:
+def exif_orientation(path: Path) -> int:
     """Raw EXIF orientation tag (1-8, 1 = normal/no correction needed).
     Neither this module's own `_image_dimensions` nor app.py's
     `load_pixmap` (which auto-rotates for on-screen display) expose this,
     so anything that needs to map coordinates from the raw file's pixel
     space onto what's actually displayed - e.g. inference.py's live face
-    detection boxes - needs to correct for it independently, using this."""
+    detection boxes, or resize_service.py's /render endpoint building a
+    throwaway PhotoEntry with no pre-indexed orientation of its own -
+    needs to correct for it independently, using this."""
     try:
         with Image.open(path) as img:
             exif = img.getexif()
@@ -214,6 +281,86 @@ def read_exif_dump(path: str) -> list[tuple[str, str]]:
                 rows.append((f"GPS {name}", _format_exif_value(value)))
     except Exception:
         pass
+    return rows
+
+
+def _parse_frame_rate(value: str | None) -> float | None:
+    """ffprobe reports frame rates as a "num/den" string (e.g. "30000/1001")
+    rather than a plain float."""
+    if not value:
+        return None
+    try:
+        num, _, den = value.partition("/")
+        return float(num) / float(den) if den else float(num)
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def read_video_metadata_dump(path: str) -> list[tuple[str, str]]:
+    """Best-effort, human-readable dump of a video's container and stream
+    metadata via ffprobe, for the "show info" inspection overlay - the video
+    counterpart to `read_exif_dump`. ffprobe only reads headers (no frame
+    decoding), so unlike actually playing the video this is safe to run even
+    on hardware where video *playback* is flaky (see
+    VIDEO_BURST_DEBOUNCE_MS). Returns [] if ffprobe isn't installed, isn't
+    on PATH, or the probe fails for any reason."""
+    if shutil.which("ffprobe") is None:
+        return []
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode != 0:
+            return []
+        data = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return []
+
+    rows: list[tuple[str, str]] = []
+    fmt = data.get("format", {})
+    if fmt.get("format_long_name"):
+        rows.append(("Container", fmt["format_long_name"]))
+    try:
+        if fmt.get("duration"):
+            rows.append(("Duration", f"{float(fmt['duration']):.1f}s"))
+    except ValueError:
+        pass
+    try:
+        if fmt.get("size"):
+            rows.append(("File size", f"{int(fmt['size']) / 1_000_000:.1f} MB"))
+    except ValueError:
+        pass
+    try:
+        if fmt.get("bit_rate"):
+            rows.append(("Bit rate", f"{int(fmt['bit_rate']) / 1000:.0f} kb/s"))
+    except ValueError:
+        pass
+    for name, value in (fmt.get("tags") or {}).items():
+        rows.append((f"Format tag {name}", _format_exif_value(value)))
+
+    for stream in data.get("streams", []):
+        kind = stream.get("codec_type", "stream")
+        prefix = f"{kind.capitalize()} #{stream.get('index')}"
+        if stream.get("codec_long_name"):
+            rows.append((f"{prefix} codec", stream["codec_long_name"]))
+        if kind == "video":
+            if stream.get("width") and stream.get("height"):
+                rows.append((f"{prefix} resolution", f"{stream['width']}x{stream['height']}"))
+            fps = _parse_frame_rate(stream.get("r_frame_rate"))
+            if fps:
+                rows.append((f"{prefix} frame rate", f"{fps:.2f} fps"))
+            for side_data in stream.get("side_data_list") or []:
+                if "rotation" in side_data:
+                    rows.append((f"{prefix} rotation", f"{side_data['rotation']}°"))
+        elif kind == "audio":
+            if stream.get("sample_rate"):
+                rows.append((f"{prefix} sample rate", f"{stream['sample_rate']} Hz"))
+            if stream.get("channels"):
+                rows.append((f"{prefix} channels", str(stream["channels"])))
+        for name, value in (stream.get("tags") or {}).items():
+            rows.append((f"{prefix} tag {name}", _format_exif_value(value)))
+
     return rows
 
 
@@ -415,18 +562,18 @@ def build_index(
         if is_video:
             width, height, display_path = _extract_video_still(path, thumb_cache_dir)
             duration_seconds = _video_duration(path)
-            exif_orientation = 1
+            orientation = 1
         else:
             width, height = _image_dimensions(path)
             display_path = None
             duration_seconds = None
-            exif_orientation = _exif_orientation(path)
+            orientation = exif_orientation(path)
 
         return PhotoEntry(
             path=str(path), mtime=stat.st_mtime, size=stat.st_size,
             taken_ts=taken_ts, lat=lat, lon=lon, width=width, height=height,
             display_path=display_path, is_video=is_video, date_is_guess=date_is_guess,
-            duration_seconds=duration_seconds, exif_orientation=exif_orientation,
+            duration_seconds=duration_seconds, exif_orientation=orientation,
         )
 
     if to_process:
