@@ -77,36 +77,79 @@ PAGE_HTML = """<!doctype html>
     margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
     background: #000; font-family: -apple-system, system-ui, sans-serif;
   }
-  #stage { position: fixed; inset: 0; background: #000; }
+  #stage { position: fixed; inset: 0; background: #000; touch-action: manipulation; }
   #stage img {
     position: absolute; inset: 0; width: 100%; height: 100%;
     object-fit: contain; opacity: 0; transition: opacity __FADE_MS__ms ease-in-out;
   }
   #stage img.visible { opacity: 1; }
+  #bottomBar {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 5;
+    display: flex; flex-direction: column;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
   #caption {
-    position: fixed; left: 0; right: 0; bottom: 0; padding: 14px 20px;
+    padding: 14px calc(20px + env(safe-area-inset-right)) 14px calc(20px + env(safe-area-inset-left));
     background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 15px; min-height: 1.2em;
   }
+  /* Touch-only control bar - a mouse/keyboard visitor never needs it (all
+     of it duplicates keyboard shortcuts), so it starts hidden and only a
+     tap on the photo (see toggleControlBar in the script below) reveals
+     it; it auto-hides again after a few seconds of inactivity. */
+  #controlBar {
+    padding: 10px calc(10px + env(safe-area-inset-right)) 6px calc(10px + env(safe-area-inset-left));
+    display: flex; flex-direction: column; gap: 8px; align-items: center;
+    background: linear-gradient(to top, rgba(0, 0, 0, 0.55), rgba(0, 0, 0, 0));
+    opacity: 0; max-height: 0; overflow: hidden; pointer-events: none;
+    transition: opacity 0.2s ease-in-out;
+  }
+  #controlBar.visible { opacity: 1; max-height: 200px; pointer-events: auto; }
+  .cbRow { display: flex; gap: 10px; }
+  .cbBtn {
+    width: 48px; height: 48px; border-radius: 50%; border: none;
+    background: rgba(255, 255, 255, 0.15); color: #fff; font-size: 20px;
+    display: flex; align-items: center; justify-content: center;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .cbBtn:active { background: rgba(255, 255, 255, 0.35); }
   #pauseBadge, #faceStatus, #filterBadge {
     position: fixed; padding: 6px 12px; border-radius: 4px;
     background: rgba(0, 0, 0, 0.6); color: #fff; font-size: 13px; display: none;
   }
   #pauseBadge.visible, #faceStatus.visible, #filterBadge.visible { display: block; }
-  #pauseBadge { top: 14px; left: 14px; }
-  #faceStatus { top: 14px; right: 14px; }
-  #filterBadge { top: 52px; right: 14px; max-width: 60%; text-align: right; }
+  #pauseBadge { top: calc(14px + env(safe-area-inset-top)); left: calc(14px + env(safe-area-inset-left)); }
+  #faceStatus { top: calc(14px + env(safe-area-inset-top)); right: calc(14px + env(safe-area-inset-right)); }
+  #filterBadge {
+    top: calc(52px + env(safe-area-inset-top)); right: calc(14px + env(safe-area-inset-right));
+    max-width: 60%; text-align: right;
+  }
   #infoPanel, #helpPanel, #filterPanel {
-    position: fixed; inset: 24px; padding: 20px; overflow: auto; border-radius: 6px;
+    position: fixed;
+    inset: calc(24px + env(safe-area-inset-top)) calc(24px + env(safe-area-inset-right))
+           calc(24px + env(safe-area-inset-bottom)) calc(24px + env(safe-area-inset-left));
+    padding: 20px; overflow: auto; border-radius: 6px;
     background: rgba(0, 0, 0, 0.85); color: #fff; display: none;
   }
   #infoPanel.visible, #helpPanel.visible { display: block; }
   #filterPanel.visible { display: flex; flex-direction: column; }
-  #infoPanel {
+  /* position: fixed (not absolute/sticky) so the close button stays put
+     relative to the viewport regardless of the panel's own scroll position -
+     the panel it belongs to is always the topmost one open. */
+  .panelClose {
+    position: fixed;
+    top: calc(24px + 8px + env(safe-area-inset-top)); right: calc(24px + 8px + env(safe-area-inset-right));
+    width: 36px; height: 36px; border-radius: 50%; border: none;
+    background: rgba(255, 255, 255, 0.15); color: #fff; font-size: 20px; line-height: 1;
+    display: flex; align-items: center; justify-content: center;
+    -webkit-tap-highlight-color: transparent; z-index: 1;
+  }
+  .panelClose:active { background: rgba(255, 255, 255, 0.35); }
+  #infoText {
     font-family: ui-monospace, monospace; font-size: 13px;
     white-space: pre-wrap; word-break: break-word;
   }
   #helpPanel, #filterPanel { font-size: 15px; }
-  #helpPanel h2, #filterPanel h2 { margin-top: 0; }
+  #helpPanel h2, #filterPanel h2 { margin-top: 0; padding-right: 44px; }
   #helpPanel ul { padding-left: 20px; }
   #helpPanel kbd {
     background: rgba(255, 255, 255, 0.15); padding: 2px 6px; border-radius: 3px;
@@ -114,8 +157,13 @@ PAGE_HTML = """<!doctype html>
   }
   #filterList { overflow: auto; flex: 1 1 auto; min-height: 0; }
   #filterHint { flex: none; margin-top: 10px; opacity: 0.7; font-size: 12px; }
-  .filterRow { padding: 5px 8px; border-radius: 3px; cursor: pointer; }
+  /* padding alone (not a fixed height) keeps this comfortably above the
+     ~44px minimum touch target size regardless of font metrics. */
+  .filterRow { padding: 13px 10px; border-radius: 3px; cursor: pointer; }
   .filterRow.current { background: #3a6ea5; }
+  @media (max-width: 600px) {
+    #infoText { font-size: 15px; }
+  }
   #faceOverlay { position: fixed; inset: 0; pointer-events: none; }
   .faceBox { position: absolute; border: 2px solid #999; box-sizing: border-box; }
   .faceBox.named { border-color: #ffe14d; }
@@ -131,12 +179,32 @@ PAGE_HTML = """<!doctype html>
   <img id="imgB" alt="">
 </div>
 <div id="faceOverlay"></div>
-<div id="caption"></div>
+<div id="bottomBar">
+  <div id="controlBar">
+    <div class="cbRow">
+      <button class="cbBtn" id="cbPrev" aria-label="Previous">⏮</button>
+      <button class="cbBtn" id="cbPause" aria-label="Pause">⏸</button>
+      <button class="cbBtn" id="cbNext" aria-label="Next">⏭</button>
+    </div>
+    <div class="cbRow">
+      <button class="cbBtn" id="cbRotate" aria-label="Rotate">↻</button>
+      <button class="cbBtn" id="cbInfo" aria-label="Info">ℹ️</button>
+      <button class="cbBtn" id="cbFaces" aria-label="Faces">🙂</button>
+      <button class="cbBtn" id="cbFilter" aria-label="Filter">🔎</button>
+      <button class="cbBtn" id="cbHelp" aria-label="Help">❓</button>
+    </div>
+  </div>
+  <div id="caption"></div>
+</div>
 <div id="pauseBadge">Paused</div>
 <div id="faceStatus"></div>
 <div id="filterBadge"></div>
-<pre id="infoPanel"></pre>
+<div id="infoPanel">
+  <button class="panelClose" data-close="info" aria-label="Close">×</button>
+  <pre id="infoText"></pre>
+</div>
 <div id="helpPanel">
+  <button class="panelClose" data-close="help" aria-label="Close">×</button>
   <h2>Keyboard shortcuts</h2>
   <ul>
     <li><kbd>&larr;</kbd> / <kbd>&rarr;</kbd> - previous / next photo</li>
@@ -147,8 +215,15 @@ PAGE_HTML = """<!doctype html>
     <li><kbd>F</kbd> - filter by category/place</li>
     <li><kbd>H</kbd> - this help</li>
   </ul>
+  <h2>Touch gestures</h2>
+  <ul>
+    <li>Swipe left / right - next / previous photo</li>
+    <li>Tap the photo - show / hide the control bar</li>
+    <li>Control bar - pause, rotate, info, faces, filter</li>
+  </ul>
 </div>
 <div id="filterPanel">
+  <button class="panelClose" data-close="filter" aria-label="Close">×</button>
   <h2>Filter by category or place</h2>
   <div id="filterList"></div>
   <div id="filterHint">&uarr;/&darr; move &middot; Space toggle &middot; Enter apply &middot; F close</div>
@@ -210,11 +285,13 @@ function step(url) {
 function togglePause() {
   userPaused = !userPaused;
   document.getElementById("pauseBadge").classList.toggle("visible", userPaused);
+  document.getElementById("cbPause").textContent = userPaused ? "▶" : "⏸";
   updateTimerState();
+  resetControlsTimer();
 }
 
 function fetchInfo() {
-  const panel = document.getElementById("infoPanel");
+  const panel = document.getElementById("infoText");
   fetch("/api/info", { credentials: "same-origin" })
     .then((res) => res.json())
     .then((data) => { panel.textContent = data.lines.join("\\n"); })
@@ -223,19 +300,20 @@ function fetchInfo() {
 
 function toggleInfo() {
   infoVisible = !infoVisible;
-  const panel = document.getElementById("infoPanel");
-  panel.classList.toggle("visible", infoVisible);
+  document.getElementById("infoPanel").classList.toggle("visible", infoVisible);
   if (infoVisible) {
-    panel.textContent = "Loading…";
+    document.getElementById("infoText").textContent = "Loading…";
     fetchInfo();
   }
   updateTimerState();
+  resetControlsTimer();
 }
 
 function toggleHelp() {
   helpVisible = !helpVisible;
   document.getElementById("helpPanel").classList.toggle("visible", helpVisible);
   updateTimerState();
+  resetControlsTimer();
 }
 
 // -- face highlighting ('v') -------------------------------------------
@@ -337,6 +415,7 @@ function toggleFaces() {
     document.getElementById("faceStatus").classList.remove("visible");
   }
   updateTimerState();
+  resetControlsTimer();
 }
 
 // -- category/place filter ('f') ----------------------------------------
@@ -447,6 +526,7 @@ function toggleFilterPanel() {
   document.getElementById("filterList").textContent = "Loading…";
   document.getElementById("filterPanel").classList.add("visible");
   updateTimerState();
+  resetControlsTimer();
   loadFilterCategories();
 }
 
@@ -458,6 +538,7 @@ function closeFilterPanel() {
   }
   document.getElementById("filterPanel").classList.remove("visible");
   updateTimerState();
+  resetControlsTimer();
 }
 
 function applyFilterSelection() {
@@ -518,6 +599,109 @@ function submitFilter(selections) {
     })
     .catch(() => {});
 }
+
+// -- touch (mobile) ------------------------------------------------------
+//
+// Entirely additive: every button/gesture below just calls the same
+// functions the keyboard handler already calls, so desktop keyboard/mouse
+// behavior is untouched. The control bar starts hidden and is irrelevant
+// to a keyboard user (resetControlsTimer no-ops while it's not visible).
+
+let controlBarVisible = false;
+let controlBarHideTimer = null;
+
+function showControlBar() {
+  controlBarVisible = true;
+  document.getElementById("controlBar").classList.add("visible");
+  resetControlsTimer();
+}
+
+function hideControlBar() {
+  controlBarVisible = false;
+  document.getElementById("controlBar").classList.remove("visible");
+  if (controlBarHideTimer) {
+    clearTimeout(controlBarHideTimer);
+    controlBarHideTimer = null;
+  }
+}
+
+function toggleControlBar() {
+  if (controlBarVisible) hideControlBar(); else showControlBar();
+}
+
+// Re-arms the auto-hide timer on every control-bar interaction; keeps the
+// bar up for as long as a panel it opened stays open, same idea as
+// timerShouldRun() above for the slideshow's own advance timer.
+function resetControlsTimer() {
+  if (controlBarHideTimer) {
+    clearTimeout(controlBarHideTimer);
+    controlBarHideTimer = null;
+  }
+  if (!controlBarVisible || infoVisible || helpVisible || filterPanelVisible) return;
+  controlBarHideTimer = setTimeout(hideControlBar, 4000);
+}
+
+const SWIPE_THRESHOLD_PX = 50;
+const TAP_MAX_MOVEMENT_PX = 10;
+const TAP_MAX_DURATION_MS = 400;
+let touchStartX = null, touchStartY = null, touchStartTime = 0;
+
+const stageEl = document.getElementById("stage");
+
+stageEl.addEventListener("touchstart", (e) => {
+  if (e.touches.length !== 1) return;
+  touchStartX = e.touches[0].clientX;
+  touchStartY = e.touches[0].clientY;
+  touchStartTime = Date.now();
+}, { passive: true });
+
+stageEl.addEventListener("touchend", (e) => {
+  if (touchStartX === null) return;
+  const touch = e.changedTouches[0];
+  const dx = touch.clientX - touchStartX;
+  const dy = touch.clientY - touchStartY;
+  const duration = Date.now() - touchStartTime;
+  touchStartX = null;
+
+  if (Math.abs(dx) > SWIPE_THRESHOLD_PX && Math.abs(dx) > Math.abs(dy)) {
+    step(dx < 0 ? "/api/next" : "/api/prev");
+    updateTimerState();
+    return;
+  }
+  if (Math.abs(dx) < TAP_MAX_MOVEMENT_PX && Math.abs(dy) < TAP_MAX_MOVEMENT_PX && duration < TAP_MAX_DURATION_MS) {
+    toggleControlBar();
+  }
+});
+
+document.getElementById("cbPrev").addEventListener("click", () => {
+  step("/api/prev");
+  updateTimerState();
+  resetControlsTimer();
+});
+document.getElementById("cbNext").addEventListener("click", () => {
+  step("/api/next");
+  updateTimerState();
+  resetControlsTimer();
+});
+document.getElementById("cbPause").addEventListener("click", togglePause);
+document.getElementById("cbRotate").addEventListener("click", () => {
+  step("/api/rotate");
+  resetControlsTimer();
+});
+document.getElementById("cbInfo").addEventListener("click", toggleInfo);
+document.getElementById("cbFaces").addEventListener("click", toggleFaces);
+document.getElementById("cbFilter").addEventListener("click", toggleFilterPanel);
+document.getElementById("cbHelp").addEventListener("click", toggleHelp);
+
+document.querySelectorAll(".panelClose").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    switch (btn.dataset.close) {
+      case "info": toggleInfo(); break;
+      case "help": toggleHelp(); break;
+      case "filter": closeFilterPanel(); break;
+    }
+  });
+});
 
 document.addEventListener("keydown", (e) => {
   if (filterPanelVisible) {

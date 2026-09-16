@@ -98,6 +98,18 @@ def test_index_page_sets_session_cookie(server):
     assert any(c.name == SESSION_COOKIE_NAME for c in jar)
 
 
+def test_index_page_includes_mobile_touch_controls(server):
+    """Cheap regression guard for the mobile control bar/gestures (no
+    headless browser in this suite to exercise them for real) - just
+    confirms the markup/CSS they depend on hasn't been accidentally lost."""
+    opener, _jar = _opener_with_cookies()
+    html = opener.open(f"http://127.0.0.1:{server.port}/", timeout=5).read().decode("utf-8")
+    assert 'id="controlBar"' in html
+    assert "touch-action: manipulation" in html
+    assert "env(safe-area-inset-bottom)" in html
+    assert 'class="panelClose"' in html
+
+
 def test_next_advances_through_all_entries_without_immediate_repeat(server):
     opener, _ = _opener_with_cookies()
     opener.open(f"http://127.0.0.1:{server.port}/", timeout=5)
