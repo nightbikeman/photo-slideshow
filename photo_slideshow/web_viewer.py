@@ -58,6 +58,7 @@ from .indexer import (
     read_video_metadata_dump,
 )
 from .inference import InferenceService
+from .prefs_client import PrefsClient
 from .resize_client import ResizeClient, build_identity_relative_path_map
 
 SESSION_COOKIE_NAME = "photoviewer_session"
@@ -873,7 +874,6 @@ class _Session:
         "playlist",
         "history",
         "hist_pos",
-        "rotation_by_path",
         "active_filter",
         "active_filter_count",
         "pending_filter_selections",
@@ -886,7 +886,6 @@ class _Session:
         self.playlist = playlist
         self.history: list[PhotoEntry] = []
         self.hist_pos = -1
-        self.rotation_by_path: dict[str, int] = {}
         self.active_filter: list[dict] | None = None
         self.active_filter_count: int | None = None
         self.pending_filter_selections: list[dict] | None = None
@@ -910,11 +909,6 @@ class _Session:
             self.hist_pos -= 1
         return self.history[self.hist_pos]
 
-    def rotate(self):
-        entry = self.current()
-        if entry is not None:
-            self.rotation_by_path[entry.path] = (self.rotation_by_path.get(entry.path, 0) + 90) % 360
-
 
 class _Server(ThreadingHTTPServer):
     def __init__(
@@ -930,6 +924,8 @@ class _Server(ThreadingHTTPServer):
         classify: ClassifyService | None = None,
         resize_host: str | None = None,
         resize_port: int = 8424,
+        rotation_by_path: dict[str, int] | None = None,
+        prefs_client: PrefsClient | None = None,
     ):
         super().__init__(address, handler_cls)
         self.entries = entries
@@ -941,6 +937,12 @@ class _Server(ThreadingHTTPServer):
         self.inference = inference
         self.classify = classify
         self.has_locations = any(e.lat is not None and e.lon is not None for e in entries)
+        # Shared across every session, not per-visitor - a photo's rotation
+        # is its own property, not a viewing session's (matches the kiosk
+        # app). Seeded once at startup (see web_main.py) from either the
+        # prefs service or the local cache file it falls back to.
+        self.rotation_by_path: dict[str, int] = dict(rotation_by_path or {})
+        self.prefs_client = prefs_client
         self.sessions: dict[str, _Session] = {}
         self.lock = threading.Lock()
         self._image_cache: dict[tuple[str, int], bytes] = {}
@@ -979,24 +981,38 @@ class _Server(ThreadingHTTPServer):
         return data
 
     def preload(self, entry: PhotoEntry | None):
-        """Kicks off a background render of `entry` (unrotated - a not-yet-
-        seen entry can't have a rotation override yet) if it isn't already
-        cached, so it's ready by the time a session actually asks for it.
-        Mirrors the kiosk app's own `_preload`/`_pixmap_cache` fix for the
-        same cold-render latency, applied every time any navigation
-        response is built - see _Handler._entry_state."""
+        """Kicks off a background render of `entry` at its currently-known
+        rotation (0 if it has none - rotation_by_path is shared across
+        sessions now, so a not-yet-seen-by-this-session entry can still
+        already have one from another session or the prefs service) if it
+        isn't already cached, so it's ready by the time a session actually
+        asks for it. Mirrors the kiosk app's own `_preload`/`_pixmap_cache`
+        fix for the same cold-render latency, applied every time any
+        navigation response is built - see _Handler._entry_state."""
         if entry is None:
             return
+        rotation = self.rotation_by_path.get(entry.path, 0)
         with self._image_cache_lock:
-            if (entry.path, 0) in self._image_cache:
+            if (entry.path, rotation) in self._image_cache:
                 return
-        self._preload_pool.submit(self._preload_task, entry)
+        self._preload_pool.submit(self._preload_task, entry, rotation)
 
-    def _preload_task(self, entry: PhotoEntry):
+    def _preload_task(self, entry: PhotoEntry, rotation: int):
         try:
-            self.render_photo(entry, 0)
+            self.render_photo(entry, rotation)
         except OSError:
             pass
+
+    def rotate(self, entry: PhotoEntry) -> int:
+        """Rotates `entry` 90° further and returns the new value - shared
+        across every session (a photo's rotation is its own property, not
+        a per-viewer setting, matching the kiosk app), persisted to the
+        prefs service if configured."""
+        new_rotation = (self.rotation_by_path.get(entry.path, 0) + 90) % 360
+        self.rotation_by_path[entry.path] = new_rotation
+        if self.prefs_client is not None:
+            self.prefs_client.patch(entry.path, rotation_degrees=new_rotation)
+        return new_rotation
 
     def get_or_create_session(self, session_id: str | None) -> tuple[str, _Session]:
         now = time.monotonic()
@@ -1014,16 +1030,6 @@ class _Server(ThreadingHTTPServer):
             session = _Session(Playlist(self.entries))
             self.sessions[new_id] = session
             return new_id, session
-
-    def get_session(self, session_id: str | None) -> _Session | None:
-        """Read-only lookup that never creates a session - for requests
-        (like fetching a photo's bytes) that need to know a session's state
-        if one already exists, but shouldn't spin up a fresh shuffled
-        playlist just because a cookie was missing or expired."""
-        if not session_id:
-            return None
-        with self.lock:
-            return self.sessions.get(session_id)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -1093,7 +1099,7 @@ class _Handler(BaseHTTPRequestHandler):
             "id": self.server.entry_id_by_path[entry.path],
             "caption": _build_caption(entry, self.server.geocode_cache),
             "is_video": entry.is_video,
-            "rotation": session.rotation_by_path.get(entry.path, 0),
+            "rotation": self.server.rotation_by_path.get(entry.path, 0),
             "active_filter": _active_filter_state(session),
         }
 
@@ -1117,7 +1123,7 @@ class _Handler(BaseHTTPRequestHandler):
         if entry is None:
             self.send_error(409)
             return
-        session.rotate()
+        self.server.rotate(entry)
         self._write_json(self._entry_state(session, entry), session_id)
 
     def _handle_info(self):
@@ -1139,8 +1145,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         entry = self.server.entries[idx]
-        session = self.server.get_session(self._session_id_from_cookie())
-        rotation = session.rotation_by_path.get(entry.path, 0) if session else 0
+        rotation = self.server.rotation_by_path.get(entry.path, 0)
         data = self.server.render_photo(entry, rotation)
         self.send_response(200)
         self.send_header("Content-Type", "image/jpeg")
@@ -1180,7 +1185,7 @@ class _Handler(BaseHTTPRequestHandler):
         # manual part. Matches the kiosk app's _render_faces formula.
         total_rotation = (
             _EXIF_ORIENTATION_ROTATION.get(entry.exif_orientation, 0)
-            + session.rotation_by_path.get(entry.path, 0)
+            + self.server.rotation_by_path.get(entry.path, 0)
         ) % 360
         self._write_json(
             {
@@ -1332,6 +1337,8 @@ class WebViewerServer:
         classify: ClassifyService | None = None,
         resize_host: str | None = None,
         resize_port: int = 8424,
+        rotation_by_path: dict[str, int] | None = None,
+        prefs_client: PrefsClient | None = None,
         host: str = "0.0.0.0",
     ):
         self._httpd = _Server(
@@ -1346,6 +1353,8 @@ class WebViewerServer:
             classify,
             resize_host,
             resize_port,
+            rotation_by_path,
+            prefs_client,
         )
         self.port = self._httpd.server_port  # actual bound port, may differ from `port` if 0 (OS-assigned)
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
@@ -1368,3 +1377,5 @@ class WebViewerServer:
             self._httpd.shutdown()
         self._httpd.server_close()
         self._httpd._preload_pool.shutdown(wait=False)
+        if self._httpd.prefs_client is not None:
+            self._httpd.prefs_client.stop()

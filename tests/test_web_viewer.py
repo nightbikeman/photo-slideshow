@@ -5,6 +5,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from unittest.mock import MagicMock
 
 import pytest
 from PIL import Image
@@ -230,6 +231,76 @@ def test_rotate_before_any_photo_shown_is_409(server):
     with pytest.raises(urllib.error.HTTPError) as exc_info:
         opener.open(f"http://127.0.0.1:{server.port}/api/rotate", timeout=5)
     assert exc_info.value.code == 409
+
+
+def test_rotation_is_shared_across_sessions(tmp_path):
+    """A photo's rotation is its own property, not a per-viewer setting -
+    one session rotating it must be visible to a different session that
+    never touched it itself."""
+    entries = _make_entries(tmp_path, n=1)
+    srv = WebViewerServer(entries=entries, geocode_cache={}, port=0, interval_ms=5000, fade_ms=300)
+    srv.start()
+    try:
+        opener_a, _ = _opener_with_cookies()
+        opener_b, _ = _opener_with_cookies()
+        opener_a.open(f"http://127.0.0.1:{srv.port}/", timeout=5)
+        opener_a.open(f"http://127.0.0.1:{srv.port}/api/next", timeout=5)
+        opener_b.open(f"http://127.0.0.1:{srv.port}/", timeout=5)
+        opener_b.open(f"http://127.0.0.1:{srv.port}/api/next", timeout=5)
+
+        resp = opener_a.open(f"http://127.0.0.1:{srv.port}/api/rotate", timeout=5)
+        assert json.loads(resp.read())["rotation"] == 90
+
+        # session B is still at hist_pos 0, so /api/prev is a no-op
+        # navigation - just re-reads the (shared) current state.
+        resp = opener_b.open(f"http://127.0.0.1:{srv.port}/api/prev", timeout=5)
+        assert json.loads(resp.read())["rotation"] == 90
+    finally:
+        srv.stop()
+
+
+def test_server_seeds_rotation_from_constructor(tmp_path):
+    entries = _make_entries(tmp_path, n=1)
+    srv = WebViewerServer(
+        entries=entries, geocode_cache={}, port=0, interval_ms=5000, fade_ms=300,
+        rotation_by_path={entries[0].path: 180},
+    )
+    srv.start()
+    try:
+        opener, _ = _opener_with_cookies()
+        opener.open(f"http://127.0.0.1:{srv.port}/", timeout=5)
+        resp = opener.open(f"http://127.0.0.1:{srv.port}/api/next", timeout=5)
+        assert json.loads(resp.read())["rotation"] == 180
+    finally:
+        srv.stop()
+
+
+def test_rotate_patches_prefs_client_when_configured(tmp_path):
+    entries = _make_entries(tmp_path, n=1)
+    mock_client = MagicMock()
+    srv = WebViewerServer(
+        entries=entries, geocode_cache={}, port=0, interval_ms=5000, fade_ms=300, prefs_client=mock_client,
+    )
+    srv.start()
+    try:
+        opener, _ = _opener_with_cookies()
+        opener.open(f"http://127.0.0.1:{srv.port}/", timeout=5)
+        opener.open(f"http://127.0.0.1:{srv.port}/api/next", timeout=5)
+        opener.open(f"http://127.0.0.1:{srv.port}/api/rotate", timeout=5)
+        mock_client.patch.assert_called_once_with(entries[0].path, rotation_degrees=90)
+    finally:
+        srv.stop()
+
+
+def test_server_stop_stops_prefs_client(tmp_path):
+    entries = _make_entries(tmp_path, n=1)
+    mock_client = MagicMock()
+    srv = WebViewerServer(
+        entries=entries, geocode_cache={}, port=0, interval_ms=5000, fade_ms=300, prefs_client=mock_client,
+    )
+    srv.start()
+    srv.stop()
+    mock_client.stop.assert_called_once()
 
 
 def test_info_before_any_photo_shown_is_409(server):

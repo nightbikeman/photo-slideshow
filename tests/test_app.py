@@ -15,6 +15,8 @@ from photo_slideshow.app import Playlist, SlideshowWindow, _clamp_label_position
 from photo_slideshow.classify import Suggestion
 from photo_slideshow.indexer import PhotoEntry
 from photo_slideshow.inference import InferenceResult
+from photo_slideshow.orientation import OrientationResult
+from photo_slideshow.prefs import load_prefs
 
 
 def _entries(n=5) -> list[PhotoEntry]:
@@ -239,6 +241,35 @@ def test_playlist_visits_every_entry_each_cycle():
     assert first_cycle == {id(e) for e in entries}
 
 
+def test_playlist_remove_excludes_entry_from_future_cycles():
+    entries = _entries(5)
+    playlist = Playlist(entries)
+    victim = entries[2]
+
+    playlist.remove(victim)
+
+    seen = {id(playlist.next()) for _ in range(200)}
+    assert id(victim) not in seen
+    assert seen == {id(e) for e in entries if e is not victim}
+
+
+def test_playlist_remove_of_unseen_entry_does_not_disturb_position():
+    """Removing an entry ahead of the current position in the shuffle order
+    must not shift `next()` onto an entry that was already shown this
+    cycle, or skip one that hasn't been shown yet."""
+    entries = _entries(6)
+    playlist = Playlist(entries)
+    first = playlist.next()
+    remaining = [e for e in entries if e is not first]
+    victim = remaining[0]
+
+    playlist.remove(victim)
+
+    rest = [playlist.next() for _ in range(4)]
+    assert victim not in rest
+    assert {id(e) for e in rest} == {id(e) for e in remaining if e is not victim}
+
+
 # -- keyboard controls --------------------------------------------------
 
 def test_right_and_left_navigate(window):
@@ -350,13 +381,36 @@ def test_get_metadata_dump_falls_back_locally_when_resize_client_fails(window):
 # -- scene/object/face detection --------------------------------------------
 
 def _fake_inference_responses(scenes=None, objects=None, faces=None):
+    """Builds a `side_effect` callable (not a plain list) for
+    `photo_slideshow.inference.requests.post`, routing by URL rather than
+    call order. Necessary because `requests` is a single shared module
+    object - patching `photo_slideshow.inference.requests.post` also
+    patches what `photo_slideshow.orientation.requests.post` resolves to,
+    since both modules just `import requests`. Every entry these tests
+    build defaults to exif_orientation=1 (no EXIF tag), so app.py's
+    automatic orientation guess (_maybe_guess_orientation) fires
+    concurrently with any inference_host-configured window here too - a
+    fixed-position list would raise StopIteration (or worse, hand a face
+    detection response to the orientation guesser) depending on which
+    background thread's request happens to land first."""
     scene_resp = MagicMock()
     scene_resp.raise_for_status.return_value = None
     scene_resp.json.return_value = {"scenes": scenes or []}
     analyze_resp = MagicMock()
     analyze_resp.raise_for_status.return_value = None
     analyze_resp.json.return_value = {"objects": objects or [], "faces": faces or []}
-    return [scene_resp, analyze_resp]
+    orientation_resp = MagicMock()
+    orientation_resp.raise_for_status.return_value = None
+    orientation_resp.json.return_value = {"rotation_degrees": 0, "confidence": 0.0}
+
+    def _route_by_url(url, **kwargs):
+        if url.endswith("/classify-orientation"):
+            return orientation_resp
+        if url.endswith("/classify"):
+            return scene_resp
+        return analyze_resp  # /analyze
+
+    return _route_by_url
 
 
 def test_no_inference_host_means_no_service(window):
@@ -1343,6 +1397,596 @@ def test_r_key_without_casting_does_not_push(window):
     """The `window` fixture doesn't configure a Chromecast."""
     _press(window, Qt.Key.Key_R)  # must not crash with cast_session is None
     assert window.rotation_by_path[window.current_entry.path] == 90
+
+
+# -- shared prefs service (prefs_client) --------------------------------------
+
+def test_r_key_patches_prefs_client_instead_of_writing_local_file(window, tmp_path):
+    window.prefs_client = MagicMock()
+    window.prefs_path = tmp_path / "photo-prefs.json"  # would be used if prefs_client were absent
+    entry = window.current_entry
+
+    _press(window, Qt.Key.Key_R)
+
+    window.prefs_client.patch.assert_called_once_with(entry.path, rotation_degrees=90)
+    assert not window.prefs_path.exists(), "prefs_client configured - the local file must not be touched"
+
+
+def test_x_key_patches_prefs_client_with_hidden_and_clears_rotation_oriented(window):
+    window.prefs_client = MagicMock()
+    entry = window.current_entry
+
+    _press(window, Qt.Key.Key_X)
+
+    window.prefs_client.patch.assert_called_once_with(
+        entry.path, hidden=True, rotation_degrees=None, oriented=False
+    )
+
+
+def test_orientation_resolved_patches_prefs_client_with_applied_rotation(window):
+    window.prefs_client = MagicMock()
+    entry = _entries(1)[0]
+    window._entry_by_path[entry.path] = entry
+    window.current_entry = entry
+
+    window._on_orientation_resolved(entry.path, OrientationResult(rotation_degrees=90, confidence=0.9))
+
+    window.prefs_client.patch.assert_called_once_with(entry.path, oriented=True, rotation_degrees=90)
+
+
+def test_orientation_resolved_patches_prefs_client_with_just_oriented_when_not_applied(window):
+    window.prefs_client = MagicMock()
+    entry = _entries(1)[0]
+    window._entry_by_path[entry.path] = entry
+    window.current_entry = entry
+
+    window._on_orientation_resolved(entry.path, OrientationResult(rotation_degrees=90, confidence=0.1))
+
+    window.prefs_client.patch.assert_called_once_with(entry.path, oriented=True)
+
+
+def test_close_stops_prefs_client(qapp, tmp_path):
+    mock_prefs_client = MagicMock()
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=_entries(1), interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            prefs_client=mock_prefs_client,
+            download_enabled=False, remote_control_enabled=False,
+        )
+        win.close()
+    mock_prefs_client.stop.assert_called_once()
+
+
+# -- hiding -------------------------------------------------------------------
+
+def test_x_key_hides_current_photo_and_advances(window):
+    hidden = window.current_entry
+    _press(window, Qt.Key.Key_X)
+
+    assert window.current_entry is not hidden
+    assert hidden.path in window.hidden_paths
+    assert hidden not in window.all_entries
+    assert all(e.path != hidden.path for e in window.history)
+
+    # never comes back up, however many times we cycle through
+    for _ in range(50):
+        assert window.current_entry.path != hidden.path
+        window.next_photo()
+
+
+def test_x_key_drops_a_rotation_recorded_for_the_hidden_photo(window):
+    entry = window.current_entry
+    _press(window, Qt.Key.Key_R)
+    assert entry.path in window.rotation_by_path
+
+    _press(window, Qt.Key.Key_X)
+    assert entry.path not in window.rotation_by_path
+
+
+def test_x_key_does_not_skip_forward_history(window):
+    """Hiding the photo you're currently looking back at (via Left) should
+    reveal whatever was next in the forward/redo history, not skip past it."""
+    a = window.current_entry
+    window.next_photo()
+    b = window.current_entry
+    window.next_photo()
+    window.previous_photo()
+    assert window.current_entry is b
+
+    _press(window, Qt.Key.Key_X)  # hide b - a is still in history behind it
+
+    assert window.current_entry is not b
+    assert b.path not in [e.path for e in window.history]
+
+
+def test_x_key_hiding_every_photo_shows_a_message_without_crashing(qapp, tmp_path):
+    entries = _entries(1)
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            download_enabled=False, remote_control_enabled=False,
+        )
+        try:
+            _press(win, Qt.Key.Key_X)
+            assert win.all_entries == []
+            assert win.current_entry is None
+            assert win.timer.isActive() is False
+            assert "no photos left" in win.image_label.text().lower()
+        finally:
+            win.close()
+
+
+def test_x_key_persists_hidden_photo_to_disk(qapp, tmp_path):
+    entries = _entries(3)
+    prefs_path = tmp_path / "photo-prefs.json"
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            prefs_path=prefs_path,
+            download_enabled=False, remote_control_enabled=False,
+        )
+        try:
+            hidden = win.current_entry
+            _press(win, Qt.Key.Key_X)
+        finally:
+            win.close()
+
+    _, hidden_paths, _ = load_prefs(prefs_path)
+    assert hidden_paths == {hidden.path}
+
+
+def test_previously_hidden_photos_are_reloaded_as_hidden(qapp, tmp_path):
+    """A photo hidden in an earlier run (as main.py would load it via
+    load_prefs) must start out hidden - excluded from `entries` like
+    main.py does, with the full hidden set carried forward so later hides
+    in this run get persisted alongside it, not overwriting it."""
+    entries = _entries(3)
+    prefs_path = tmp_path / "photo-prefs.json"
+    previously_hidden = entries[1].path
+    live_entries = [e for e in entries if e.path != previously_hidden]
+
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=live_entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            prefs_path=prefs_path,
+            hidden_paths={previously_hidden},
+            download_enabled=False, remote_control_enabled=False,
+        )
+        try:
+            assert all(e.path != previously_hidden for e in win.all_entries)
+            _press(win, Qt.Key.Key_X)  # hide a second photo this run
+        finally:
+            win.close()
+
+    _, hidden_paths, _ = load_prefs(prefs_path)
+    assert previously_hidden in hidden_paths
+    assert len(hidden_paths) == 2
+
+
+def test_x_key_drops_an_orientation_check_recorded_for_the_hidden_photo(window):
+    entry = window.current_entry
+    window.oriented_paths.add(entry.path)
+
+    _press(window, Qt.Key.Key_X)
+
+    assert entry.path not in window.oriented_paths
+
+
+# -- automatic orientation guessing -------------------------------------------
+
+def test_orientation_service_created_only_with_inference_host(qapp, tmp_path):
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=_entries(1), interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            download_enabled=False, remote_control_enabled=False,
+        )
+        try:
+            assert win.orientation is None
+        finally:
+            win.close()
+
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=_entries(1), interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            download_enabled=False, remote_control_enabled=False,
+            inference_host="192.168.1.109",
+        )
+        try:
+            assert win.orientation is not None
+        finally:
+            win.close()
+
+
+def test_show_entry_requests_a_guess_when_orientation_configured(qapp, tmp_path):
+    entries = _entries(1)
+    entries[0].exif_orientation = 1
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            download_enabled=False, remote_control_enabled=False,
+            inference_host="192.168.1.109",
+        )
+        try:
+            win.orientation = MagicMock()
+            win._show_entry(entries[0])
+            win.orientation.request.assert_called_once_with(entries[0])
+        finally:
+            win.close()
+
+
+def test_maybe_guess_orientation_requests_for_photo_with_no_exif_orientation(window):
+    window.orientation = MagicMock()
+    entry = _entries(1)[0]
+    entry.exif_orientation = 1
+
+    window._maybe_guess_orientation(entry)
+
+    window.orientation.request.assert_called_once_with(entry)
+
+
+def test_maybe_guess_orientation_skips_photo_with_known_exif_orientation(window):
+    window.orientation = MagicMock()
+    entry = _entries(1)[0]
+    entry.exif_orientation = 6  # EXIF already says how to display it - never second-guessed
+
+    window._maybe_guess_orientation(entry)
+
+    window.orientation.request.assert_not_called()
+
+
+def test_maybe_guess_orientation_skips_videos(window):
+    window.orientation = MagicMock()
+    entry = _video_entry()
+    entry.exif_orientation = 1
+
+    window._maybe_guess_orientation(entry)
+
+    window.orientation.request.assert_not_called()
+
+
+def test_maybe_guess_orientation_skips_already_checked_photo(window):
+    window.orientation = MagicMock()
+    entry = _entries(1)[0]
+    entry.exif_orientation = 1
+    window.oriented_paths.add(entry.path)
+
+    window._maybe_guess_orientation(entry)
+
+    window.orientation.request.assert_not_called()
+
+
+def test_maybe_guess_orientation_skips_manually_rotated_photo(window):
+    """A photo the user (or an earlier guess) already set a rotation for
+    is never re-asked - avoids a stale in-flight request later clobbering
+    it, see test_orientation_resolved_never_overwrites_a_newer_rotation."""
+    window.orientation = MagicMock()
+    entry = _entries(1)[0]
+    entry.exif_orientation = 1
+    window.rotation_by_path[entry.path] = 90
+
+    window._maybe_guess_orientation(entry)
+
+    window.orientation.request.assert_not_called()
+
+
+def test_orientation_resolved_applies_a_confident_guess(window):
+    entry = _entries(1)[0]  # exif_orientation defaults to 1 - eligible for auto-apply
+    window._entry_by_path[entry.path] = entry
+    window.current_entry = entry
+
+    window._on_orientation_resolved(entry.path, OrientationResult(rotation_degrees=90, confidence=0.9))
+
+    assert window.rotation_by_path[entry.path] == 90
+    assert entry.path in window.oriented_paths
+
+
+def test_orientation_resolved_discards_a_low_confidence_guess(window):
+    entry = _entries(1)[0]
+    window._entry_by_path[entry.path] = entry
+    window.current_entry = entry
+
+    window._on_orientation_resolved(entry.path, OrientationResult(rotation_degrees=90, confidence=0.1))
+
+    assert entry.path not in window.rotation_by_path
+    assert entry.path in window.oriented_paths  # checked regardless - never re-asked
+
+
+def test_orientation_resolved_discards_a_zero_degree_guess(window):
+    """rotation_degrees == 0 means 'already upright' - nothing to apply,
+    and no reason to litter rotation_by_path with a no-op entry."""
+    entry = _entries(1)[0]
+    window._entry_by_path[entry.path] = entry
+    window.current_entry = entry
+
+    window._on_orientation_resolved(entry.path, OrientationResult(rotation_degrees=0, confidence=0.99))
+
+    assert entry.path not in window.rotation_by_path
+    assert entry.path in window.oriented_paths
+
+
+def test_orientation_resolved_never_overwrites_a_newer_rotation(window):
+    """A manual 'r' press (or an earlier guess) that landed while this
+    request was in flight must win - the guess is discarded, not stomped
+    over it."""
+    entry = _entries(1)[0]
+    window._entry_by_path[entry.path] = entry
+    window.current_entry = entry
+    window.rotation_by_path[entry.path] = 270
+
+    window._on_orientation_resolved(entry.path, OrientationResult(rotation_degrees=90, confidence=0.99))
+
+    assert window.rotation_by_path[entry.path] == 270
+    assert entry.path in window.oriented_paths
+
+
+def test_orientation_resolved_never_auto_applies_for_a_known_exif_orientation(window):
+    """The 'i' overlay's diagnostic lookup (_orientation_lines) asks about
+    photos with perfectly good EXIF orientation too, purely so the guess
+    can be judged by eye against a known-correct answer - such a guess
+    must never be silently applied, unlike a real
+    _maybe_guess_orientation-triggered request."""
+    entry = _entries(1)[0]
+    entry.exif_orientation = 6  # EXIF already says how to display this
+    window._entry_by_path[entry.path] = entry
+    window.current_entry = entry
+
+    window._on_orientation_resolved(entry.path, OrientationResult(rotation_degrees=90, confidence=0.99))
+
+    assert entry.path not in window.rotation_by_path
+    assert entry.path not in window.oriented_paths
+
+
+def test_orientation_resolved_reapplies_pixmap_only_for_current_entry(window):
+    entries = _entries(2)
+    for e in entries:
+        window._entry_by_path[e.path] = e
+    window.current_entry = entries[0]
+    with patch.object(window, "_apply_pixmap") as mock_apply:
+        window._on_orientation_resolved(entries[1].path, OrientationResult(rotation_degrees=90, confidence=0.9))
+        mock_apply.assert_not_called()
+
+        window._on_orientation_resolved(entries[0].path, OrientationResult(rotation_degrees=90, confidence=0.9))
+        mock_apply.assert_called_once()
+
+
+def test_orientation_guess_persists_to_disk(qapp, tmp_path):
+    entries = _entries(1)
+    prefs_path = tmp_path / "photo-prefs.json"
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            prefs_path=prefs_path,
+            download_enabled=False, remote_control_enabled=False,
+        )
+        try:
+            entry = win.current_entry
+            win._on_orientation_resolved(entry.path, OrientationResult(rotation_degrees=180, confidence=0.95))
+        finally:
+            win.close()
+
+    rotations, _, oriented_paths = load_prefs(prefs_path)
+    assert rotations[entry.path] == 180
+    assert entry.path in oriented_paths
+
+
+# -- 'i' overlay orientation-guess line ---------------------------------------
+
+def test_orientation_lines_shows_loading_before_resolved(window):
+    window.orientation = MagicMock()
+    window.orientation.lookup.return_value = None
+    entry = _entries(1)[0]
+
+    assert window._orientation_lines(entry) == ["Orientation guess: looking up…"]
+
+
+def test_orientation_lines_reports_service_error(window):
+    window.orientation = MagicMock()
+    window.orientation.lookup.return_value = OrientationResult(error="connection refused")
+    entry = _entries(1)[0]
+
+    lines = window._orientation_lines(entry)
+    assert "unavailable" in lines[0]
+    assert "connection refused" in lines[0]
+
+
+def test_orientation_lines_marks_applied_when_confident_and_exif_unknown(window):
+    window.orientation = MagicMock()
+    window.orientation.lookup.return_value = OrientationResult(rotation_degrees=90, confidence=0.9)
+    entry = _entries(1)[0]  # exif_orientation defaults to 1 - "no EXIF info"
+
+    lines = window._orientation_lines(entry)
+    assert "90" in lines[0] and "90%" in lines[0]
+    assert "(applied)" in lines[0]
+
+
+def test_orientation_lines_marks_not_applied_when_below_threshold(window):
+    window.orientation = MagicMock()
+    window.orientation.lookup.return_value = OrientationResult(rotation_degrees=90, confidence=0.1)
+    entry = _entries(1)[0]
+
+    lines = window._orientation_lines(entry)
+    assert "not applied" in lines[0]
+
+
+def test_orientation_lines_marks_comparison_only_when_exif_already_known(window):
+    """The whole point of showing this for every photo is to compare the
+    guess against photos whose real orientation is already known - such a
+    guess is purely informational, never applied, regardless of
+    confidence (see test_orientation_resolved_never_auto_applies_for_a_
+    known_exif_orientation for the corresponding apply-side guarantee)."""
+    window.orientation = MagicMock()
+    window.orientation.lookup.return_value = OrientationResult(rotation_degrees=90, confidence=0.99)
+    entry = _entries(1)[0]
+    entry.exif_orientation = 6
+
+    lines = window._orientation_lines(entry)
+    assert "comparison only" in lines[0]
+
+
+def test_orientation_lines_marks_already_upright(window):
+    window.orientation = MagicMock()
+    window.orientation.lookup.return_value = OrientationResult(rotation_degrees=0, confidence=0.95)
+    entry = _entries(1)[0]
+
+    lines = window._orientation_lines(entry)
+    assert "already upright" in lines[0]
+
+
+def test_i_overlay_includes_orientation_line_when_configured(window):
+    window.orientation = MagicMock()
+    window.orientation.lookup.return_value = OrientationResult(rotation_degrees=90, confidence=0.9)
+
+    window._update_exif_panel()
+
+    assert "Orientation guess:" in window.exif_content.text()
+
+
+def test_i_overlay_omits_orientation_line_without_inference_host(window):
+    """The `window` fixture doesn't configure inference_host, so
+    window.orientation is None."""
+    window._update_exif_panel()
+
+    assert "Orientation guess:" not in window.exif_content.text()
+
+
+def test_i_overlay_omits_orientation_line_for_videos(window):
+    window.orientation = MagicMock()
+    window.current_entry = _video_entry()
+
+    window._update_exif_panel()
+
+    window.orientation.lookup.assert_not_called()
+    assert "Orientation guess:" not in window.exif_content.text()
+
+
+def test_i_key_shows_orientation_guess_once_resolved(qapp, tmp_path):
+    entries = _entries_with_real_images(tmp_path, n=1)
+    resp = MagicMock()
+    resp.raise_for_status.return_value = None
+    resp.json.return_value = {"rotation_degrees": 90, "confidence": 0.82}
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()), \
+         patch("photo_slideshow.orientation.requests.post", return_value=resp):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            remote_control_enabled=False,
+            inference_host="192.168.1.109",
+        )
+        try:
+            _press(win, Qt.Key.Key_I)
+            assert "looking up" in win.exif_content.text()
+
+            assert _wait_until(lambda: "Orientation guess: 90" in win.exif_content.text(), qapp)
+            assert "82%" in win.exif_content.text()
+            assert "(applied)" in win.exif_content.text()
+        finally:
+            win.close()
+
+
+# -- busy indicator ------------------------------------------------------------
+
+def test_any_service_busy_false_by_default(window):
+    """The `window` fixture has no inference_host, so inference/orientation/
+    classify are all None, and the real geocoder has nothing pending."""
+    assert window._any_service_busy() is False
+
+
+def test_any_service_busy_true_when_geocoder_busy(window):
+    window.geocoder = MagicMock()
+    window.geocoder.is_busy.return_value = True
+
+    assert window._any_service_busy() is True
+
+
+def test_any_service_busy_true_when_inference_busy(window):
+    window.inference = MagicMock()
+    window.inference.is_busy.return_value = True
+
+    assert window._any_service_busy() is True
+
+
+def test_any_service_busy_true_when_orientation_busy(window):
+    window.orientation = MagicMock()
+    window.orientation.is_busy.return_value = True
+
+    assert window._any_service_busy() is True
+
+
+def test_any_service_busy_true_when_classify_busy(window):
+    window.classify = MagicMock()
+    window.classify.is_busy.return_value = True
+
+    assert window._any_service_busy() is True
+
+
+def test_any_service_busy_false_when_all_idle(window):
+    window.geocoder = MagicMock()
+    window.geocoder.is_busy.return_value = False
+    window.inference = MagicMock()
+    window.inference.is_busy.return_value = False
+    window.orientation = MagicMock()
+    window.orientation.is_busy.return_value = False
+    window.classify = MagicMock()
+    window.classify.is_busy.return_value = False
+
+    assert window._any_service_busy() is False
+
+
+def test_tick_busy_indicator_shows_and_advances_while_busy(window):
+    window.geocoder = MagicMock()
+    window.geocoder.is_busy.return_value = True
+
+    window._tick_busy_indicator()
+
+    assert window.busy_indicator.isVisible() is True
+    first_frame = window.busy_indicator.text()
+    assert first_frame in app_mod.BUSY_SPINNER_FRAMES
+
+    window._tick_busy_indicator()
+    assert window.busy_indicator.text() != first_frame  # moved on to the next spinner frame
+
+
+def test_tick_busy_indicator_hides_once_idle(window):
+    window.geocoder = MagicMock()
+    window.geocoder.is_busy.return_value = True
+    window._tick_busy_indicator()
+    assert window.busy_indicator.isVisible() is True
+
+    window.geocoder.is_busy.return_value = False
+    window._tick_busy_indicator()
+
+    assert window.busy_indicator.isVisible() is False
+
+
+def test_pausing_repositions_a_visible_busy_indicator(window):
+    """The busy indicator stacks below the pause badge, so toggling pause
+    while it's showing must move it, not leave it overlapping the badge
+    until the next 90ms tick happens to reposition it."""
+    window.geocoder = MagicMock()
+    window.geocoder.is_busy.return_value = True
+    window._tick_busy_indicator()
+    before = window.busy_indicator.pos()
+
+    _press(window, Qt.Key.Key_Space)  # pause - shows the pause badge above it
+
+    assert window.busy_indicator.pos() != before
 
 
 # -- help overlay -------------------------------------------------------------

@@ -131,6 +131,12 @@ class InferenceService(QObject):
             self._queue.put(entry)
         return None
 
+    def is_busy(self) -> bool:
+        """True while at least one photo's scene/object/face analysis is
+        in flight - drives the busy-indicator spinner in app.py (see
+        SlideshowWindow._any_service_busy)."""
+        return bool(self._pending)
+
     def stop(self):
         self._stop.set()
 

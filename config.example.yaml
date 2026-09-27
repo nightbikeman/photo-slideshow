@@ -93,6 +93,27 @@ exclude:
 # remote's filter control; has no effect unless inference_host is set.
 # inference_classify_port: 8095
 
+# Port of a companion orientation-guessing service on inference_host. Any
+# photo with no usable EXIF orientation tag is automatically sent to it (no
+# key press needed) for a best-guess upright rotation, which is then
+# remembered permanently, same as a manual 'r' press - see the README's
+# "About automatic orientation guessing". orientation_min_confidence (0-1)
+# is the minimum confidence before a guess is actually applied; below it
+# the photo is just left as-is. Has no effect unless inference_host is set.
+# inference_orientation_port: 8096
+# orientation_min_confidence: 0.6
+
+# Host/IP of a LAN box running the photo-prefs service - centralizes
+# per-photo rotation/hidden/orientation-checked state (the 'r' and 'x' keys,
+# and the automatic orientation guess above) so it's shared by every client
+# (this kiosk, the standalone web viewer below, any other kiosk) instead of
+# being trapped in this machine's own cache_dir/photo-prefs.json. That local
+# file is still used as an offline fallback cache if the service is
+# unreachable at startup. Unset (the default) keeps everything local only,
+# as before.
+# prefs_host: 192.168.1.109
+# prefs_port: 8098
+
 # Host/IP of a LAN box running the standalone resize service (see
 # resize_main.py) - offloads the decode/resize/JPEG-encode work behind the
 # web viewer's photos and Chromecast casting to that box instead of doing

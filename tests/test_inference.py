@@ -78,6 +78,23 @@ def test_lookup_hit_returns_synchronously_without_network(tmp_path, qapp):
             service.stop()
 
 
+def test_is_busy_reflects_pending_lookups(tmp_path, qapp):
+    entry = _entry(tmp_path)
+    scene_resp = _fake_response({"scenes": []})
+    analyze_resp = _fake_response({"objects": [], "faces": []})
+
+    with patch("photo_slideshow.inference.requests.post", side_effect=[scene_resp, analyze_resp]):
+        service = InferenceService("192.168.1.109", 8092, 8093)
+        try:
+            assert service.is_busy() is False
+
+            service.lookup(entry)
+            assert service.is_busy() is True
+            assert _wait_for(lambda: not service.is_busy(), qapp)
+        finally:
+            service.stop()
+
+
 def test_face_and_object_boxes_rescaled_when_image_is_downscaled(tmp_path, qapp):
     """A photo larger than MAX_DIMENSION gets downscaled before upload
     (inference.py:_encode_for_upload), so any box the service returns is in

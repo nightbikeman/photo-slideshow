@@ -14,6 +14,8 @@ def _args(**overrides) -> argparse.Namespace:
         exclude=None, active_hours=None,
         inference_host=None, inference_image_port=None, inference_scene_port=None,
         inference_classify_port=None,
+        inference_orientation_port=None, orientation_min_confidence=None,
+        prefs_host=None, prefs_port=None,
         video_burst_seconds=None, video_burst_exclude_category=None,
     )
     base.update(overrides)
@@ -82,6 +84,8 @@ def test_inference_host_defaults_to_disabled():
     assert settings.inference_image_port == 8092
     assert settings.inference_scene_port == 8093
     assert settings.inference_classify_port == 8095
+    assert settings.inference_orientation_port == 8096
+    assert settings.orientation_min_confidence == 0.6
 
 
 def test_inference_host_from_config_and_cli():
@@ -110,6 +114,34 @@ def test_inference_classify_port_from_config_and_cli():
 
     settings = resolve_settings(_args(dir="/photos", inference_classify_port=9200), config)
     assert settings.inference_classify_port == 9200
+
+
+def test_orientation_settings_from_config_and_cli():
+    config = {"inference_orientation_port": 9096, "orientation_min_confidence": 0.75}
+    settings = resolve_settings(_args(dir="/photos"), config)
+    assert settings.inference_orientation_port == 9096
+    assert settings.orientation_min_confidence == 0.75
+
+    settings = resolve_settings(
+        _args(dir="/photos", inference_orientation_port=9300, orientation_min_confidence=0.9), config
+    )
+    assert settings.inference_orientation_port == 9300
+    assert settings.orientation_min_confidence == 0.9
+
+
+def test_prefs_settings_from_config_and_cli():
+    settings = resolve_settings(_args(dir="/photos"), {})
+    assert settings.prefs_host is None
+    assert settings.prefs_port == 8098
+
+    config = {"prefs_host": "192.168.1.109", "prefs_port": 9098}
+    settings = resolve_settings(_args(dir="/photos"), config)
+    assert settings.prefs_host == "192.168.1.109"
+    assert settings.prefs_port == 9098
+
+    settings = resolve_settings(_args(dir="/photos", prefs_host="10.0.0.5", prefs_port=9200), config)
+    assert settings.prefs_host == "10.0.0.5"
+    assert settings.prefs_port == 9200
 
 
 def test_remote_library_defaults_to_false_and_requires_dir():

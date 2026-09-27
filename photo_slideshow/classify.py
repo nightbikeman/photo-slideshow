@@ -97,6 +97,12 @@ class ClassifyService(QObject):
     def cached_video_exclusions(self) -> frozenset[str] | None:
         return self._video_exclusions
 
+    def is_busy(self) -> bool:
+        """True while a categories fetch, a keyword-filter fetch, or a
+        video-exclusions fetch is in flight - drives the busy-indicator
+        spinner in app.py (see SlideshowWindow._any_service_busy)."""
+        return self._categories_pending or bool(self._filter_pending) or self._video_exclusions_pending
+
     def stop(self):
         self._stop.set()
 

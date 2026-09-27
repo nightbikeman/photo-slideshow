@@ -107,6 +107,10 @@ routine settings change.
 | `--inference-image-port` | `8092` | Port of image-service's `/analyze` endpoint (object + face detection) on `--inference-host` |
 | `--inference-scene-port` | `8093` | Port of scene-service's `/classify` endpoint (scene classification) on `--inference-host` |
 | `--inference-classify-port` | `8095` | Port of the category/keyword-filter service's endpoints (see below) on `--inference-host`, used by the `f` filter picker |
+| `--inference-orientation-port` | `8096` | Port of the orientation-guessing service's `/classify-orientation` endpoint (see below) on `--inference-host` - used automatically, no key press needed |
+| `--orientation-min-confidence` | `0.6` | Minimum confidence (0-1) the orientation-guessing service must report before its guess is actually applied to a photo |
+| `--prefs-host` | none (local file only) | Host/IP of a LAN box running the photo-prefs service (see below) - centralizes the `r`/`x` keys' per-photo state across every client instead of keeping it to this machine's own `photo-prefs.json` |
+| `--prefs-port` | `8098` | Port of the photo-prefs service on `--prefs-host` |
 | `--resize-host` | none (renders locally) | Host/IP of a LAN box running the standalone resize service (see below) to offload photo decode/resize/JPEG-encode work to - speeds up the on-screen slideshow itself as well as casting (`c`) - handy when this machine's own disk access to the library is slow (e.g. NFS) or its CPU is weak |
 | `--resize-port` | `8424` | Port of the resize service on `--resize-host` |
 | `--remote-library` | disabled | Fetch the photo index from `--resize-host` instead of scanning `--dir` locally - for a machine with no (or only slow) local access to the library at all. Requires `--resize-host`; `--dir` isn't needed in this mode |
@@ -149,8 +153,14 @@ routine settings change.
 - `c` — cast the current photo to a Chromecast (needs `--chromecast-name`
   and the `pychromecast` package; see below)
 - `r` — rotate the current photo 90° clockwise (display only, doesn't
-  touch the file on disk); remembered per-photo for the rest of the run,
-  so it stays rotated if that photo comes up again
+  touch the file on disk); remembered per-photo in `photo-prefs.json`
+  under `--cache-dir`, so it stays rotated on future runs too - or, with
+  `--prefs-host` set (see below), shared live with every other client
+  instead of just this machine
+- `x` — hide the current photo: it disappears immediately and is skipped
+  on every future run, remembered the same way as rotation (no undo from
+  within the app - edit or delete `photo-prefs.json` to bring one back, or
+  the row on `--prefs-host` if that's configured)
 - `w` — show/hide a QR code (bottom-right) linking to the independent web
   viewer — a separate, standalone service, not this same photo; see below
 - `h` — toggle a help overlay listing all of these
@@ -158,6 +168,12 @@ routine settings change.
   with buttons for everything above except help — see below
 - A small "▶" badge appears on video entries, whether shown as a still or
   actually playing a live burst (see below)
+- A small spinner (top-right, below the pause badge) appears whenever a
+  background LAN request is in flight - reverse geocoding, scene/object/
+  face detection, orientation guessing, or keyword-filter indexing - and
+  disappears the moment none are; a plain ASCII `| / - \` cycle rather than
+  a spinner glyph, since glyph rendering has been flaky on kiwi's Pi font
+  setup (see the `⏸` pause symbol above)
 - A date shown with a trailing `*` (e.g. "March 5, 2020*") means it's a
   guess — the file's last-modified time, because neither Takeout JSON nor
   the photo's own EXIF had a real date. Unmarked dates come from one of
@@ -425,6 +441,71 @@ location suggestions start sparse and fill in gradually rather than all at
 once - deliberately, since eagerly resolving every distinct spot up front
 would both take a long time (thousands of rate-limited requests) and starve
 caption lookups for whatever photo happens to be on screen.
+
+### About automatic orientation guessing
+
+Most cameras write an EXIF orientation tag, which this app always trusts
+outright - see the `r` key above. Some photos have none at all (common for
+screenshots, downloaded images, or anything that's been re-saved/scanned
+without preserving EXIF), and without that tag there's no way to tell how
+the raw pixel data should be displayed.
+
+With `--inference-host` set, any photo with no usable EXIF orientation tag
+is automatically sent to a companion orientation-guessing service (`POST
+/classify-orientation` on `--inference-orientation-port`, default `8096`,
+same LAN box as the other inference services above) the first time it's
+shown - no key press needed. If the guess clears `--orientation-min-
+confidence` (default `0.6`), it's applied and remembered permanently, in
+`photo-prefs.json`, exactly like a manual `r` press (including that a
+later manual `r` press adjusts further from there, same as if you'd
+pressed `r` that many times yourself). Below that confidence, or on any
+request failure, the photo is just left as-is. Either way the photo is
+never asked about again, so this costs at most one background request per
+photo, ever, spread out naturally as photos come up in the shuffle over
+the running lifetime of the kiosk (see "About the keyword filter" above
+for the same lazy-first-time-shown posture).
+
+Since a missing tag and an explicit "1, already upright" tag are
+indistinguishable (see indexer.py's `exif_orientation`), this also fires
+for photos that already display correctly - harmlessly, since a confident
+guess of "no rotation needed" changes nothing and a wrong low-confidence
+guess is simply discarded. Unset (the default), nothing here ever makes a
+request, same as the rest of the `--inference-host` features.
+
+To judge how good the guesses actually are, the `i` overlay adds an
+`Orientation guess:` line - for *every* non-video photo, not just ones
+with no EXIF orientation, so a guess can be compared by eye against a
+photo whose real orientation is already known. It shows the raw
+rotation/confidence and one of: `applied`, `below --orientation-min-
+confidence, not applied`, `already upright`, or (for a photo with a known
+EXIF orientation) `shown for comparison only, never applied` - that last
+case is purely diagnostic and, unlike the automatic guess above, is never
+written to `photo-prefs.json` or acted on.
+
+### About the shared preferences service
+
+By default, everything above (`r`/`x`, and the automatic orientation guess)
+is written to `photo-prefs.json` under `--cache-dir`, local to this one
+machine. With `--prefs-host` set (a LAN box running the companion
+photo-prefs service - not part of this repo, see its own project), the same
+data instead lives in one shared place every client reads from and writes
+to: the kiosk app, the standalone web viewer (`--prefs-host`/`--prefs-port`
+work the same way there - see `web_main.py --help`), and any other kiosk
+pointed at the same service. Rotate a photo from the web viewer and it
+shows up already rotated on the kiosk (and vice versa); hide one from the
+kiosk and it's gone from the web viewer's shuffle too, next time it
+restarts.
+
+The local `photo-prefs.json` file isn't abandoned in this mode - it becomes
+an offline fallback cache instead: the full current state is fetched from
+the service once at startup and cached there, so a client that can't reach
+the service (or is starting for the first time while it happens to be down)
+still comes up with the last-known-good preferences rather than none at
+all. Live writes (a manual rotate, a hide, an orientation guess resolving)
+go straight to the service in the background and never block the UI, same
+posture as every other optional LAN service this project talks to - a slow
+or unreachable prefs service degrades to "this session's changes aren't
+shared until it's back," never a freeze or a crash.
 
 ### About video bursts
 

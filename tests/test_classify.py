@@ -50,6 +50,19 @@ def test_categories_loaded_excludes_null_face_and_sorts_by_count(qapp):
             service.stop()
 
 
+def test_is_busy_reflects_categories_fetch(qapp):
+    with patch("photo_slideshow.classify.requests.get", return_value=_fake_response(CATEGORIES_PAYLOAD)):
+        service = ClassifyService("192.168.1.109", 8095)
+        try:
+            assert service.is_busy() is False
+
+            service.ensure_categories_loading()
+            assert service.is_busy() is True
+            assert _wait_for(lambda: not service.is_busy(), qapp)
+        finally:
+            service.stop()
+
+
 def test_ensure_categories_loading_is_idempotent(qapp):
     with patch("photo_slideshow.classify.requests.get", return_value=_fake_response(CATEGORIES_PAYLOAD)) as mock_get:
         service = ClassifyService("192.168.1.109", 8095)

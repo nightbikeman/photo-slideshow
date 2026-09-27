@@ -97,6 +97,21 @@ class Playlist:
             return self._order[0]
         return self._order[peek_pos]
 
+    def remove(self, entry: PhotoEntry):
+        """Drops `entry` (e.g. just hidden by the user) from both the fixed
+        set and the current shuffle order, keeping `_pos` pointing at the
+        same still-live entry it did before - so the very next `next()`
+        call continues on rather than skipping or repeating one."""
+        if entry in self._entries:
+            self._entries.remove(entry)
+        try:
+            idx = self._order.index(entry)
+        except ValueError:
+            return
+        del self._order[idx]
+        if idx <= self._pos:
+            self._pos -= 1
+
 
 def build_relative_index(entries: list[PhotoEntry], root: Path | None) -> dict[str, PhotoEntry]:
     """Maps each entry's path, relative to `root`, back to the entry

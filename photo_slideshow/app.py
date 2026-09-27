@@ -32,6 +32,9 @@ from .indexer import (
     read_video_metadata_dump,
 )
 from .inference import InferenceResult, InferenceService
+from .orientation import OrientationResult, OrientationService
+from .prefs import save_prefs
+from .prefs_client import PrefsClient
 from .remote_control import RemoteControlServer
 from .resize_client import ResizeClient, build_identity_relative_path_map
 
@@ -50,8 +53,9 @@ HELP_TEXT = """Keyboard shortcuts
 →          next photo
 ←          previous photo
 Space / p  pause / resume
-r          rotate current photo 90° clockwise
-i          toggle photo info (EXIF/video metadata + scene/face detection + QR download code)
+r          rotate current photo 90° clockwise (remembered permanently)
+x          hide current photo - never shown again (remembered permanently)
+i          toggle photo info (EXIF/video metadata + scene/face/orientation detection + QR download code)
 f          filter photos by scene/object/face keyword and/or location
            (in the picker: Space checks/unchecks several, Enter applies them)
 v          highlight and label faces on the current photo (needs --inference-host)
@@ -229,6 +233,10 @@ class _FaceOverlay(QWidget):
             painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, text)
 
 
+BUSY_SPINNER_FRAMES = ["|", "/", "-", "\\"]  # plain ASCII - Unicode glyph rendering has been flaky on kiwi's
+# Raspberry Pi font setup (see the pause badge's "⏸" symbol), so this avoids that class of bug entirely.
+
+
 class SlideshowWindow(QWidget):
     def __init__(
         self,
@@ -237,6 +245,11 @@ class SlideshowWindow(QWidget):
         fade_ms: int,
         geocode_cache_path: Path,
         user_agent: str,
+        prefs_path: Path | None = None,
+        prefs_client: PrefsClient | None = None,
+        rotation_by_path: dict[str, int] | None = None,
+        hidden_paths: set[str] | None = None,
+        oriented_paths: set[str] | None = None,
         photo_root: Path | None = None,
         active_hours: tuple[dt_time, dt_time] | None = None,
         download_enabled: bool = True,
@@ -251,6 +264,8 @@ class SlideshowWindow(QWidget):
         inference_image_port: int = 8092,
         inference_scene_port: int = 8093,
         inference_classify_port: int = 8095,
+        inference_orientation_port: int = 8096,
+        orientation_min_confidence: float = 0.6,
         resize_host: str | None = None,
         resize_port: int = 8424,
         video_burst_seconds: float = 5.0,
@@ -297,7 +312,14 @@ class SlideshowWindow(QWidget):
             except OSError:
                 self.remote_control = None  # e.g. port already in use
 
+        self.prefs_path = prefs_path
+        self.prefs_client = prefs_client
+        self.hidden_paths: set[str] = set(hidden_paths or set())
+        self.oriented_paths: set[str] = set(oriented_paths or set())
+        self.orientation_min_confidence = orientation_min_confidence
+
         self.all_entries = entries
+        self._entry_by_path: dict[str, PhotoEntry] = {e.path: e for e in entries}
         self.photo_root = photo_root
         self._entries_by_relative_path = build_relative_index(entries, photo_root)
         self._relative_path_by_path = (
@@ -309,7 +331,7 @@ class SlideshowWindow(QWidget):
         self.playlist = Playlist(entries)
         self.history: list[PhotoEntry] = []
         self.hist_pos = -1
-        self.rotation_by_path: dict[str, int] = {}
+        self.rotation_by_path: dict[str, int] = dict(rotation_by_path or {})
 
         self.geocoder = Geocoder(geocode_cache_path, user_agent)
         self.geocoder.resolved.connect(self._on_geocode_resolved)
@@ -322,6 +344,13 @@ class SlideshowWindow(QWidget):
                 inference_host, inference_image_port, inference_scene_port, resize_client=self.resize_client
             )
             self.inference.resolved.connect(self._on_inference_resolved)
+
+        self.orientation: OrientationService | None = None
+        if inference_host:
+            self.orientation = OrientationService(
+                inference_host, inference_orientation_port, resize_client=self.resize_client
+            )
+            self.orientation.resolved.connect(self._on_orientation_resolved)
 
         self.active_filter: list[Suggestion] | None = None  # None = no filter; a non-empty list = union of these
         self._active_filter_count = 0
@@ -382,6 +411,17 @@ class SlideshowWindow(QWidget):
             "padding: 10px 18px; font-size: 18px; font-weight: bold; border-radius: 6px;"
         )
         self.pause_label.hide()
+
+        self.busy_indicator = QLabel(self)
+        self.busy_indicator.setStyleSheet(
+            "color: white; background-color: rgba(0, 0, 0, 160); "
+            "padding: 4px 10px; font-size: 16px; font-weight: bold; border-radius: 6px;"
+        )
+        self.busy_indicator.hide()
+        self._busy_frame = 0
+        self.busy_timer = QTimer(self)
+        self.busy_timer.timeout.connect(self._tick_busy_indicator)
+        self.busy_timer.start(250)
 
         self.video_badge = QLabel("▶", self)
         self.video_badge.setStyleSheet(
@@ -549,6 +589,8 @@ class SlideshowWindow(QWidget):
         self.pause_label.setVisible(self.timer_paused)
         if self.timer_paused:
             self._position_pause_indicator()
+        if self.busy_indicator.isVisible():
+            self._position_busy_indicator()  # stacks below the pause badge - its visibility just changed
         self._update_timer_state()
         if self.remote_control is not None:
             self.remote_control.set_state(paused=self.timer_paused)
@@ -1105,6 +1147,8 @@ class SlideshowWindow(QWidget):
             self._update_face_overlay(entry)
         if self.casting:
             self._push_to_cast(entry)
+        if self.orientation is not None:
+            self._maybe_guess_orientation(entry)
 
         if self._video_burst_eligible(entry):
             # Debounced (see VIDEO_BURST_DEBOUNCE_MS) - don't touch the video
@@ -1208,6 +1252,7 @@ class SlideshowWindow(QWidget):
         if entry is None:
             return
         self.rotation_by_path[entry.path] = (self.rotation_by_path.get(entry.path, 0) + 90) % 360
+        self._save_prefs(entry.path, rotation_degrees=self.rotation_by_path[entry.path])
         self._apply_pixmap(self._pixmap_cache.get(_display_path(entry)))
         if self.face_overlay_visible and not entry.is_video and self.inference is not None:
             result = self.inference.lookup(entry)
@@ -1215,6 +1260,127 @@ class SlideshowWindow(QWidget):
                 self._render_faces(entry, result.faces)
         if self.casting:
             self._push_to_cast(entry)
+
+    def _save_prefs(self, path: str, **fields):
+        """Persists a change to one photo's preferences - `fields` is any
+        subset of rotation_degrees/hidden/oriented, matching
+        prefs_client.PrefsClient.patch's partial-update contract. With a
+        prefs service configured, only that one field set is sent (a
+        cheap, fire-and-forget PATCH); otherwise falls back to rewriting
+        the whole local cache file from the current in-memory state (the
+        original, pre-service posture - `fields` is unused in that case,
+        since the file has no notion of a partial update)."""
+        if self.prefs_client is not None:
+            self.prefs_client.patch(path, **fields)
+        elif self.prefs_path is not None:
+            save_prefs(self.prefs_path, self.rotation_by_path, self.hidden_paths, self.oriented_paths)
+
+    def _maybe_guess_orientation(self, entry: PhotoEntry):
+        """Kicks off a background orientation guess (see orientation.py) the
+        first time a photo with no usable EXIF orientation is shown - videos
+        and any photo whose EXIF orientation tag says otherwise are never
+        second-guessed, only ever this "we genuinely don't know" case (see
+        indexer.exif_orientation - a missing tag and an explicit "1, already
+        upright" tag are indistinguishable, so this also fires harmlessly
+        for already-correct photos; the guess is simply discarded if it
+        doesn't clear orientation_min_confidence). Already-asked photos
+        (this run or a past one, tracked in `oriented_paths`) and anything
+        the user has already manually rotated (`rotation_by_path`) are
+        never re-asked, the latter so a pending guess can't clobber a
+        rotation the user already picked - see _on_orientation_resolved."""
+        if entry.is_video or entry.exif_orientation != 1:
+            return
+        if entry.path in self.oriented_paths or entry.path in self.rotation_by_path:
+            return
+        self.orientation.request(entry)
+
+    def _on_orientation_resolved(self, path: str, result: OrientationResult):
+        """Fires for both this service's callers: _maybe_guess_orientation's
+        real auto-apply request, and _orientation_lines' diagnostic lookup
+        for the 'i' overlay (which asks about photos with perfectly good
+        EXIF orientation too, purely so the guess can be eyeballed against
+        a known-correct answer) - so a guess is only ever actually applied
+        (and only ever recorded in the persisted `oriented_paths`, which
+        _maybe_guess_orientation's own "already asked" check relies on)
+        when the entry itself is still one _maybe_guess_orientation would
+        have asked about in the first place."""
+        entry = self._entry_by_path.get(path)
+        applied = False
+        if entry is not None and entry.exif_orientation == 1:
+            self.oriented_paths.add(path)
+            fields = {"oriented": True}
+            if (
+                not result.error
+                and result.rotation_degrees
+                and result.confidence >= self.orientation_min_confidence
+                and path not in self.rotation_by_path  # a manual 'r' press while this was in flight wins
+            ):
+                self.rotation_by_path[path] = result.rotation_degrees
+                fields["rotation_degrees"] = result.rotation_degrees
+                applied = True
+            self._save_prefs(path, **fields)
+
+        current = getattr(self, "current_entry", None)
+        if current is not None and current.path == path:
+            if applied:
+                self._apply_pixmap(self._pixmap_cache.get(_display_path(current)))
+                if self.casting:
+                    self._push_to_cast(current)
+            if self.exif_visible:
+                self._update_exif_panel()
+
+    def hide_current(self):
+        """'x': permanently excludes the current photo from the slideshow -
+        removed from this run immediately and never loaded again on future
+        runs (see prefs_path/load_prefs in main.py)."""
+        entry = getattr(self, "current_entry", None)
+        if entry is None:
+            return
+        self.hidden_paths.add(entry.path)
+        self.rotation_by_path.pop(entry.path, None)
+        self.oriented_paths.discard(entry.path)
+        self._save_prefs(entry.path, hidden=True, rotation_degrees=None, oriented=False)
+        # Whatever was ahead of `entry` in forward (redo) history shifts down
+        # into its slot once `entry` is removed below - remembered here so we
+        # can tell "just show what's now sitting at hist_pos" (redo history
+        # existed) apart from "pull a fresh one from the playlist" (entry was
+        # the live edge), rather than always advancing and silently skipping
+        # whatever photo was next in line.
+        had_forward_history = self.hist_pos < len(self.history) - 1
+        self._remove_entry(entry)
+        if not self.all_entries:
+            self.current_entry = None
+            self.image_label.setText("No photos left - all hidden")
+            self.image_label.setStyleSheet("color: gray; font-size: 20px;")
+            self.caption_label.setText("")
+            self.timer.stop()
+            return
+        if had_forward_history and self.history:
+            self._advance(self.history[self.hist_pos], animate=True)
+            self._update_timer_state()
+        else:
+            self.next_photo()
+
+    def _remove_entry(self, entry: PhotoEntry):
+        """Strips `entry` out of every place it's tracked, so a hidden
+        photo can't resurface via history, an active keyword filter, or a
+        filter re-applied later in the same run."""
+        self.all_entries = [e for e in self.all_entries if e.path != entry.path]
+        self._entry_by_path.pop(entry.path, None)
+        self.playlist.remove(entry)
+        self.history = [e for e in self.history if e.path != entry.path]
+        self.hist_pos = min(self.hist_pos, len(self.history) - 1)
+        rel = self._relative_path_by_path.pop(entry.path, None)
+        if rel is not None:
+            self._entries_by_relative_path.pop(rel, None)
+        if self.active_filter:
+            self._active_filter_count = max(0, self._active_filter_count - 1)
+            self._update_filter_badge()
+            if self.remote_control is not None:
+                names = ", ".join(s.display for s in self.active_filter)
+                self.remote_control.set_state(
+                    active_filter=f"“{names}”", active_filter_count=self._active_filter_count
+                )
 
     def _update_caption(self, entry: PhotoEntry):
         date_str = _format_date(entry)
@@ -1260,6 +1426,10 @@ class SlideshowWindow(QWidget):
         if self.inference is not None:
             lines.append("")
             lines.extend(self._inference_lines(entry))
+
+        if self.orientation is not None and not entry.is_video:
+            lines.append("")
+            lines.extend(self._orientation_lines(entry))
 
         lines.append("")
         lines.append("Video metadata:" if entry.is_video else "EXIF tags:")
@@ -1311,6 +1481,30 @@ class SlideshowWindow(QWidget):
         if not lines:
             lines.append("Scene/objects/faces: nothing detected")
         return lines
+
+    def _orientation_lines(self, entry: PhotoEntry) -> list[str]:
+        """Orientation-guessing service's raw result for the 'i' overlay -
+        shown for every (non-video) photo, not just the ones
+        _maybe_guess_orientation would ever act on, so a guess can be
+        visually compared against a photo whose real orientation is
+        already known from EXIF - useful for judging the model's accuracy
+        before trusting --orientation-min-confidence. `self.orientation`
+        must be set - callers check that first."""
+        result = self.orientation.lookup(entry)
+        if result is None:
+            return ["Orientation guess: looking up…"]
+        if result.error:
+            return [f"Orientation guess: unavailable ({result.error})"]
+
+        if entry.exif_orientation != 1:
+            note = "EXIF orientation already known - shown for comparison only, never applied"
+        elif not result.rotation_degrees:
+            note = "already upright"
+        elif result.confidence >= self.orientation_min_confidence:
+            note = "applied"
+        else:
+            note = f"below --orientation-min-confidence ({self.orientation_min_confidence:.2f}), not applied"
+        return [f"Orientation guess: {result.rotation_degrees}° CW, {result.confidence * 100:.0f}% confidence ({note})"]
 
     def _on_inference_resolved(self, path: str, result: InferenceResult):
         entry = getattr(self, "current_entry", None)
@@ -1370,6 +1564,7 @@ class SlideshowWindow(QWidget):
             self._apply_pixmap(self._pixmap_cache.get(_display_path(current)))
         self._position_caption()
         self._position_pause_indicator()
+        self._position_busy_indicator()
         self._position_video_badge()
         self._position_face_status()
         self._position_exif_panel()
@@ -1395,6 +1590,31 @@ class SlideshowWindow(QWidget):
         margin = 24
         self.pause_label.move(self.width() - self.pause_label.width() - margin, margin)
         self.pause_label.raise_()
+
+    def _position_busy_indicator(self):
+        self.busy_indicator.adjustSize()
+        margin = 24
+        top = margin + (self.pause_label.height() + 8 if self.pause_label.isVisible() else 0)
+        self.busy_indicator.move(self.width() - self.busy_indicator.width() - margin, top)
+        self.busy_indicator.raise_()
+
+    def _any_service_busy(self) -> bool:
+        return (
+            self.geocoder.is_busy()
+            or (self.inference is not None and self.inference.is_busy())
+            or (self.orientation is not None and self.orientation.is_busy())
+            or (self.classify is not None and self.classify.is_busy())
+        )
+
+    def _tick_busy_indicator(self):
+        if self._any_service_busy():
+            self._busy_frame = (self._busy_frame + 1) % len(BUSY_SPINNER_FRAMES)
+            self.busy_indicator.setText(BUSY_SPINNER_FRAMES[self._busy_frame])
+            if not self.busy_indicator.isVisible():
+                self.busy_indicator.show()
+                self._position_busy_indicator()
+        elif self.busy_indicator.isVisible():
+            self.busy_indicator.hide()
 
     def _position_cast_badge(self):
         self.cast_badge.adjustSize()
@@ -1516,6 +1736,8 @@ class SlideshowWindow(QWidget):
             self.toggle_cast()
         elif key == Qt.Key.Key_R:
             self.rotate_current()
+        elif key == Qt.Key.Key_X:
+            self.hide_current()
         elif key == Qt.Key.Key_H:
             self.toggle_help()
         elif key == Qt.Key.Key_F:
@@ -1536,11 +1758,16 @@ class SlideshowWindow(QWidget):
             self._apply_filter_picker_selection()
 
     def closeEvent(self, event):
+        self.busy_timer.stop()
         self.geocoder.stop()
         if self.inference is not None:
             self.inference.stop()
+        if self.orientation is not None:
+            self.orientation.stop()
         if self.classify is not None:
             self.classify.stop()
+        if self.prefs_client is not None:
+            self.prefs_client.stop()
         if self.download_server is not None:
             self.download_server.stop()
         if self.cast_session is not None and self.casting:

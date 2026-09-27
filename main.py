@@ -27,6 +27,8 @@ from photo_slideshow.app import SlideshowWindow
 from photo_slideshow.config import load_config, resolve_settings
 from photo_slideshow.indexer import build_index, filter_by_min_size, thin_bursts
 from photo_slideshow.library import load_remote_entries
+from photo_slideshow.prefs import load_prefs
+from photo_slideshow.prefs_client import PrefsClient, load_remote_prefs
 from photo_slideshow.resize_client import ResizeClient
 
 BASE_USER_AGENT = "photo-slideshow-app/1.0 (+local personal use)"
@@ -154,6 +156,37 @@ def parse_args() -> argparse.Namespace:
         help="Port of the category/keyword-filter service's endpoints on --inference-host, used by the 'f' filter picker (default: 8095).",
     )
     p.add_argument(
+        "--inference-orientation-port",
+        type=int,
+        default=None,
+        help="Port of the orientation-guessing service's /classify-orientation endpoint on --inference-host "
+        "(default: 8096). Used automatically, with no key press needed, for any photo whose EXIF has no usable "
+        "orientation tag - see --orientation-min-confidence.",
+    )
+    p.add_argument(
+        "--orientation-min-confidence",
+        type=float,
+        default=None,
+        help="Minimum confidence (0-1) the orientation-guessing service must report before its guess is applied "
+        "to a photo with no EXIF orientation info; below this the photo is just left as-is (default: 0.6). "
+        "Requires --inference-host.",
+    )
+    p.add_argument(
+        "--prefs-host",
+        default=None,
+        help="Host/IP of a LAN box running the photo-prefs service - centralizes per-photo rotation/hidden/"
+        "orientation-checked state that would otherwise live only in this machine's local cache "
+        "(--cache-dir/photo-prefs.json), so it's shared with every other client (other kiosks, the web "
+        "viewer). Unset (the default) keeps using the local file only, as before. If the service is "
+        "unreachable at startup, the last successfully-fetched copy of it (cached locally) is used instead.",
+    )
+    p.add_argument(
+        "--prefs-port",
+        type=int,
+        default=None,
+        help="Port of the photo-prefs service on --prefs-host (default: 8098).",
+    )
+    p.add_argument(
         "--resize-host",
         default=None,
         help="Host/IP of a LAN box running the resize service (see resize_main.py) to offload photo "
@@ -204,6 +237,12 @@ def main():
 
     settings.cache_dir.mkdir(parents=True, exist_ok=True)
     geocode_cache_path = settings.cache_dir / "geocode-cache.json"
+    prefs_path = settings.cache_dir / "photo-prefs.json"
+    prefs_client = PrefsClient(settings.prefs_host, settings.prefs_port) if settings.prefs_host else None
+    if prefs_client is not None:
+        rotation_by_path, hidden_paths, oriented_paths = load_remote_prefs(prefs_client, prefs_path)
+    else:
+        rotation_by_path, hidden_paths, oriented_paths = load_prefs(prefs_path)
     library_label = "the remote library"
 
     if settings.remote_library:
@@ -259,6 +298,17 @@ def main():
     if thinned:
         print(f"Thinned {thinned} photo(s) from dense time-lapse/burst sequences (kept ~1 every {settings.burst_thin_seconds:g}s).")
 
+    if hidden_paths:
+        before = len(entries)
+        entries = [e for e in entries if e.path not in hidden_paths]
+        hidden_count = before - len(entries)
+        if hidden_count:
+            print(f"Skipping {hidden_count} photo(s) hidden with the 'x' key.")
+
+    if not entries:
+        print(f"error: no photos left under {library_label} - all hidden with the 'x' key", file=sys.stderr)
+        sys.exit(1)
+
     with_location = sum(1 for e in entries if e.lat is not None)
     with_video = sum(1 for e in entries if e.is_video)
     print(f"Loaded {len(entries)} photos ({with_location} with GPS data, {with_video} video stills).")
@@ -282,6 +332,11 @@ def main():
         fade_ms=settings.fade_ms,
         geocode_cache_path=geocode_cache_path,
         user_agent=user_agent,
+        prefs_path=prefs_path,
+        prefs_client=prefs_client,
+        rotation_by_path=rotation_by_path,
+        hidden_paths=hidden_paths,
+        oriented_paths=oriented_paths,
         active_hours=settings.active_hours,
         download_enabled=settings.download_enabled,
         download_port=settings.download_port,
@@ -295,6 +350,8 @@ def main():
         inference_image_port=settings.inference_image_port,
         inference_scene_port=settings.inference_scene_port,
         inference_classify_port=settings.inference_classify_port,
+        inference_orientation_port=settings.inference_orientation_port,
+        orientation_min_confidence=settings.orientation_min_confidence,
         resize_host=settings.resize_host,
         resize_port=settings.resize_port,
         video_burst_seconds=settings.video_burst_seconds,

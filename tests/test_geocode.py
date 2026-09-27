@@ -67,6 +67,27 @@ def test_lookup_hit_returns_synchronously_without_network(tmp_path, qapp):
             geocoder.stop()
 
 
+def test_is_busy_reflects_pending_lookups(tmp_path, qapp):
+    cache_path = tmp_path / "geocode-cache.json"
+
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
+        geocoder = Geocoder(cache_path, "test-agent/1.0")
+        try:
+            assert geocoder.is_busy() is False
+
+            geocoder.lookup(48.8584, 2.2945)
+            assert geocoder.is_busy() is True
+
+            for _ in range(50):
+                qapp.processEvents()
+                if not geocoder.is_busy():
+                    break
+                time.sleep(0.05)
+            assert geocoder.is_busy() is False
+        finally:
+            geocoder.stop()
+
+
 def test_resolved_lookup_persists_to_disk(tmp_path, qapp):
     cache_path = tmp_path / "geocode-cache.json"
 

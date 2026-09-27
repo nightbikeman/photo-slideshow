@@ -65,6 +65,10 @@ class Settings:
     inference_image_port: int = 8092
     inference_scene_port: int = 8093
     inference_classify_port: int = 8095
+    inference_orientation_port: int = 8096
+    orientation_min_confidence: float = 0.6
+    prefs_host: str | None = None
+    prefs_port: int = 8098
     resize_host: str | None = None
     resize_port: int = 8424
     video_burst_seconds: float = 5.0
@@ -119,6 +123,10 @@ def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
         inference_image_port=int(pick("inference_image_port", 8092)),
         inference_scene_port=int(pick("inference_scene_port", 8093)),
         inference_classify_port=int(pick("inference_classify_port", 8095)),
+        inference_orientation_port=int(pick("inference_orientation_port", 8096)),
+        orientation_min_confidence=float(pick("orientation_min_confidence", 0.6)),
+        prefs_host=pick("prefs_host", None),
+        prefs_port=int(pick("prefs_port", 8098)),
         resize_host=pick("resize_host", None),
         resize_port=int(pick("resize_port", 8424)),
         video_burst_seconds=float(pick("video_burst_seconds", 5.0)),

@@ -28,6 +28,8 @@ from photo_slideshow.geocode import load_cache
 from photo_slideshow.indexer import build_index, build_relative_index, filter_by_min_size, thin_bursts
 from photo_slideshow.inference import InferenceService
 from photo_slideshow.library import load_remote_entries
+from photo_slideshow.prefs import load_prefs
+from photo_slideshow.prefs_client import PrefsClient, load_remote_prefs
 from photo_slideshow.resize_client import ResizeClient, build_identity_relative_path_map
 from photo_slideshow.web_viewer import WebViewerServer
 
@@ -62,6 +64,17 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Fetch the photo index from --resize-host instead of scanning --dir locally. Requires --resize-host "
         "(config-file only otherwise, like --resize-host itself - see config.example.yaml).",
+    )
+    p.add_argument(
+        "--prefs-host",
+        default=None,
+        help="Host/IP of a LAN box running the photo-prefs service - shares rotation/hidden state with the kiosk "
+        "app and any other client instead of keeping it to this process only (config-file only otherwise, like "
+        "--resize-host itself - see config.example.yaml).",
+    )
+    p.add_argument(
+        "--prefs-port", type=int, default=None,
+        help="Port of the photo-prefs service on --prefs-host (default: 8098).",
     )
     return p.parse_args()
 
@@ -128,6 +141,16 @@ def main():
     entries = filter_by_min_size(entries, settings.min_size)
     entries = thin_bursts(entries, settings.burst_thin_seconds)
 
+    prefs_path = settings.cache_dir / "photo-prefs.json"
+    prefs_client = PrefsClient(settings.prefs_host, settings.prefs_port) if settings.prefs_host else None
+    if prefs_client is not None:
+        rotation_by_path, hidden_paths, _oriented_paths = load_remote_prefs(prefs_client, prefs_path)
+    else:
+        rotation_by_path, hidden_paths, _oriented_paths = load_prefs(prefs_path)
+
+    if hidden_paths:
+        entries = [e for e in entries if e.path not in hidden_paths]
+
     if not entries:
         print(f"error: no photos left under {library_label} after filtering", file=sys.stderr)
         sys.exit(1)
@@ -173,6 +196,8 @@ def main():
         classify=classify,
         resize_host=settings.resize_host,
         resize_port=settings.resize_port,
+        rotation_by_path=rotation_by_path,
+        prefs_client=prefs_client,
     )
     print(f"Web viewer available at http://{local_ip()}:{server.port}/")
     try:
@@ -184,6 +209,8 @@ def main():
             inference.stop()
         if classify is not None:
             classify.stop()
+        if prefs_client is not None:
+            prefs_client.stop()
 
 
 if __name__ == "__main__":

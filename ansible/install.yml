@@ -61,6 +61,16 @@
     slideshow_inference_image_port: 8092
     slideshow_inference_scene_port: 8093
     slideshow_inference_classify_port: 8095
+    slideshow_inference_orientation_port: 8096
+    slideshow_orientation_min_confidence: 0.6
+    # Host running the photo-prefs service - centralizes per-photo rotation/
+    # hidden/orientation-checked state so it's shared with every other client
+    # instead of staying trapped in this machine's own cache_dir/photo-
+    # prefs.json (still used as an offline fallback if the service is
+    # unreachable at startup). Empty disables it, keeping everything local
+    # only, as before.
+    slideshow_prefs_host: ""
+    slideshow_prefs_port: 8098
     # Host running the standalone resize service (see install_resize_service.yml,
     # ../resize_main.py) that this instance should offload photo decode/
     # resize/JPEG-encode work to (web viewer photos + Chromecast casting),

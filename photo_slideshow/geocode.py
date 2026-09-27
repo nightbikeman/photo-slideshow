@@ -87,6 +87,12 @@ class Geocoder(QObject):
         network activity."""
         return self._cache.get(cache_key(lat, lon))
 
+    def is_busy(self) -> bool:
+        """True while at least one reverse-geocode lookup is enqueued or
+        being rate-limited/waited on - drives the busy-indicator spinner in
+        app.py (see SlideshowWindow._any_service_busy)."""
+        return bool(self._pending)
+
     def stop(self):
         self._stop.set()
 
