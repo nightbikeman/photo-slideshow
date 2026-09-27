@@ -9,7 +9,7 @@ import pytest
 from PIL import Image
 
 from photo_slideshow import indexer
-from photo_slideshow.indexer import PhotoEntry, build_index, filter_by_min_size, thin_bursts
+from photo_slideshow.indexer import PhotoEntry, build_index, filter_by_min_size, read_exif_dump, thin_bursts
 
 try:
     import cv2
@@ -97,6 +97,27 @@ def test_exif_orientation_defaults_to_normal_without_a_tag(tmp_photo_dir, tmp_pa
     entries = build_index(tmp_photo_dir, tmp_path / "cache.json", rebuild=True)
     entry = _by_name(entries, "IMG_0003.jpg")  # no EXIF at all in this fixture
     assert entry.exif_orientation == 1
+
+
+def test_read_exif_dump_omits_makernote(tmp_path):
+    """MakerNote is a manufacturer-proprietary binary blob (format differs,
+    largely undocumented, per camera maker) - decoding it as UTF-8 just
+    produces an unreadable wall of replacement characters, so it's dropped
+    entirely rather than shown as noise in the EXIF inspection overlay."""
+    p = tmp_path / "photo.jpg"
+    Image.new("RGB", (100, 50)).save(
+        p,
+        exif=piexif.dump({
+            "0th": {piexif.ImageIFD.Make: b"TestCam"},
+            "Exif": {piexif.ExifIFD.MakerNote: bytes(range(256)) * 4},
+        }),
+    )
+
+    rows = read_exif_dump(str(p))
+
+    names = [name for name, _value in rows]
+    assert "MakerNote" not in names
+    assert "Make" in names
 
 
 def test_cache_schema_upgrade_backfills_exif_orientation(tmp_path):

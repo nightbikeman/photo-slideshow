@@ -274,6 +274,12 @@ def read_exif_dump(path: str) -> list[tuple[str, str]]:
 
             for tag_id, value in exif.get_ifd(ExifTags.IFD.Exif).items():
                 name = ExifTags.TAGS.get(tag_id, f"Exif:{tag_id}")
+                if name == "MakerNote":
+                    # A manufacturer-proprietary binary blob - format differs
+                    # (and is largely undocumented) per camera maker, so a
+                    # generic UTF-8 decode just produces an unreadable wall
+                    # of replacement characters. Nothing useful to show here.
+                    continue
                 rows.append((name, _format_exif_value(value)))
 
             for tag_id, value in exif.get_ifd(ExifTags.IFD.GPSInfo).items():
