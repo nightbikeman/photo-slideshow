@@ -1,0 +1,13 @@
+# Managed by Ansible (ansible/install_resize_service.yml) - do not edit by
+# hand, edit the playbook's variables instead and re-run it.
+
+[Unit]
+Description=Periodically rescan the {{ resize_rescan_root }} resize-service root for newly added photos
+
+[Timer]
+OnBootSec={{ resize_rescan_interval }}
+OnUnitActiveSec={{ resize_rescan_interval }}
+Persistent=true
+
+[Install]
+WantedBy=timers.target

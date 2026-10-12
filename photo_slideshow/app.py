@@ -62,6 +62,7 @@ v          highlight and label faces on the current photo (needs --inference-hos
 c          cast current photo to Chromecast
 w          show/hide a QR code linking to the independent web viewer
            (a separate browsable slideshow, see web_main.py)
+n          show only recently-taken photos (press again for all photos)
 h          toggle this help
 Esc / q    quit (asks to confirm)
 
@@ -270,6 +271,7 @@ class SlideshowWindow(QWidget):
         resize_port: int = 8424,
         video_burst_seconds: float = 5.0,
         video_burst_exclude_category: list[str] | None = None,
+        recent_count: int = 200,
     ):
         super().__init__()
         self.setWindowTitle("Photo Slideshow")
@@ -283,6 +285,7 @@ class SlideshowWindow(QWidget):
         self.interval_ms = interval_ms
         self.active_hours = active_hours
         self.blanked = False
+        self.recent_count = recent_count
         self.download_ttl = download_ttl
         self.web_viewer_port = web_viewer_port
 
@@ -711,6 +714,18 @@ class SlideshowWindow(QWidget):
             self.web_qr_label.hide()
             self.web_qr_caption.hide()
 
+    def toggle_recent(self):
+        """Filters down to the self.recent_count most-recently-taken
+        photos (see apply_filter's "recent" branch) - a quick way to catch
+        up on whatever's been added lately without waiting for the shuffle
+        to get there on its own. Pressing the key again (while already
+        showing recent photos) clears back to the full library, same as
+        picking "All photos" in the filter picker would."""
+        if self.active_filter and any(s.kind == "recent" for s in self.active_filter):
+            self._clear_filter()
+        else:
+            self.apply_filter([Suggestion(label="Recent", kind="recent", count=0)])
+
     def _on_remote_command(self, action: str):
         {
             "next": self.next_photo,
@@ -908,7 +923,7 @@ class SlideshowWindow(QWidget):
             self._clear_filter()
             return
         self._pending_filter_keys.clear()  # invalidate any previous in-flight apply
-        needs_classify = any(s.kind != "location" for s in suggestions)
+        needs_classify = any(s.kind not in ("location", "recent") for s in suggestions)
         if needs_classify and self.classify is None:
             self._flash_filter_badge("Category filter not configured (no --inference-host)")
             return
@@ -924,6 +939,18 @@ class SlideshowWindow(QWidget):
                     e.path for e in self.all_entries
                     if e.lat is not None and e.lon is not None and self.geocoder.cached_place(e.lat, e.lon) == s.label
                 }
+                continue
+            if s.kind == "recent":
+                # Also fully local - sorted by taken_ts (which is already
+                # mtime-backfilled for anything with no real EXIF/Takeout
+                # date, same as everywhere else this field is used), not
+                # file mtime directly, so this means "recently taken", not
+                # "recently scanned/copied into the library".
+                recent = sorted(
+                    (e for e in self.all_entries if e.taken_ts is not None),
+                    key=lambda e: e.taken_ts, reverse=True,
+                )[: self.recent_count]
+                self._filter_match_paths |= {e.path for e in recent}
                 continue
             cached = self.classify.lookup_filter(s.label)
             if cached is not None:
@@ -1746,6 +1773,8 @@ class SlideshowWindow(QWidget):
             self.toggle_faces()
         elif key == Qt.Key.Key_W:
             self.toggle_web_qr()
+        elif key == Qt.Key.Key_N:
+            self.toggle_recent()
         elif self.filter_picker_visible and key == Qt.Key.Key_Up:
             self._move_filter_cursor(-1)
         elif self.filter_picker_visible and key == Qt.Key.Key_Down:

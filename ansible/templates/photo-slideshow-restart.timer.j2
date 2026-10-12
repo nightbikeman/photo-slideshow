@@ -1,0 +1,12 @@
+# Managed by Ansible (ansible/install.yml) - do not edit by hand, edit the
+# playbook's variables instead and re-run it.
+
+[Unit]
+Description=Periodically restart photo-slideshow.service to pick up new photos
+
+[Timer]
+OnCalendar={{ slideshow_restart_on_calendar }}
+Persistent=true
+
+[Install]
+WantedBy=timers.target

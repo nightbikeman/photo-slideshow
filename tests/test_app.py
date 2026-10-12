@@ -917,6 +917,43 @@ def test_location_suggested_from_cache_and_filters_playlist_without_inference_ho
         win.close()
 
 
+def test_n_key_filters_to_recently_taken_photos(window):
+    """window's fixture entries have taken_ts 1000..1004 (see _entries) -
+    with the default recent_count=200 (far more than the 5 available),
+    "recent" should match everything, but still go through the same
+    active_filter/badge machinery as any other filter."""
+    _press(window, Qt.Key.Key_N)
+    assert window.active_filter is not None
+    assert [s.kind for s in window.active_filter] == ["recent"]
+    assert window._active_filter_count == 5
+
+
+def test_n_key_respects_recent_count(qapp, tmp_path):
+    entries = _entries(5)  # taken_ts 1000..1004 - 1004 is the most recent
+    win = SlideshowWindow(
+        entries=entries, interval_ms=100_000, fade_ms=0,
+        geocode_cache_path=tmp_path / "geocode-cache.json",
+        user_agent="test-agent/1.0",
+        remote_control_enabled=False,
+        recent_count=2,
+    )
+    try:
+        _press(win, Qt.Key.Key_N)
+        assert win._active_filter_count == 2
+        assert win.current_entry.path in (entries[3].path, entries[4].path)  # the 2 most recently taken
+    finally:
+        win.close()
+
+
+def test_n_key_again_clears_the_recent_filter(window):
+    _press(window, Qt.Key.Key_N)
+    assert window.active_filter is not None
+
+    _press(window, Qt.Key.Key_N)
+    assert window.active_filter is None
+    assert window.filter_badge.isVisible() is False
+
+
 def test_no_gps_data_and_no_inference_host_flashes_not_configured(window):
     """The `window` fixture has neither GPS-tagged entries nor inference_host."""
     assert window.classify is None

@@ -1,0 +1,14 @@
+# Managed by Ansible (ansible/install.yml) - do not edit by hand, edit the
+# playbook's variables instead and re-run it.
+
+[Unit]
+Description=Restart photo-slideshow.service so it re-fetches a fresh photo index
+# A running kiosk only ever fetches the index once, at its own startup -
+# it has no periodic re-check of its own (see main.py/library.py) - so this
+# is what actually surfaces newly added photos (e.g. ones a resize-service
+# root's own periodic rescan, see install_resize_service.yml's
+# resize_rescan_root, has already picked up) in the slideshow itself.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl --user restart photo-slideshow.service

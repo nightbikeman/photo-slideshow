@@ -59,6 +59,17 @@
 # checkout (needs the `rsync` binary + the ansible.posix collection,
 # already required for the ACL task below too), landing in the dedicated
 # user's own home directory rather than whoever ran this playbook's.
+#
+# Set resize_rescan_root to a configured root's name (e.g. "immich") to
+# also install a systemd timer that periodically re-triggers
+# `/index/rebuild?root=<name>` for just that one root - for a root that
+# keeps gaining new photos on its own (e.g. Immich, continuously synced),
+# so they show up in the served index without waiting for this service's
+# own daily recycle (and without relying on an /index call from a client -
+# a long-running kiosk/web-viewer process only ever fetches the index once,
+# at its own startup). Left empty (the default), no periodic rescanning is
+# installed - the index still only moves forward via this service's own
+# daily restart's first /index call, or an explicit manual rebuild.
 
 - name: Install and configure the photo resize service
   hosts: photo_slideshow_resize
@@ -71,6 +82,8 @@
       "": "{{ ansible_facts['env']['HOME'] }}/Pictures"
     resize_port: 8424
     enable_service: true
+    resize_rescan_root: ""
+    resize_rescan_interval: "1h"
 
   tasks:
     - name: Install system packages (RedHat/Fedora family)
@@ -213,3 +226,39 @@
         enabled: true
         state: restarted
       when: enable_service | bool and resize_service_needs_restart
+
+    - name: Install the periodic-rescan oneshot unit
+      ansible.builtin.template:
+        src: photo-slideshow-resize-rescan.service.j2
+        dest: /etc/systemd/system/photo-slideshow-resize-rescan.service
+        mode: "0644"
+      when: resize_rescan_root | length > 0
+      register: rescan_unit_file
+
+    - name: Install the periodic-rescan timer
+      ansible.builtin.template:
+        src: photo-slideshow-resize-rescan.timer.j2
+        dest: /etc/systemd/system/photo-slideshow-resize-rescan.timer
+        mode: "0644"
+      when: resize_rescan_root | length > 0
+      register: rescan_timer_file
+
+    - name: Reload the systemd daemon (periodic-rescan units)
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: (rescan_unit_file.changed | default(false)) or (rescan_timer_file.changed | default(false))
+
+    - name: Enable and (re)start the periodic-rescan timer
+      ansible.builtin.systemd:
+        name: photo-slideshow-resize-rescan.timer
+        enabled: true
+        state: restarted
+      when: resize_rescan_root | length > 0
+
+    - name: Disable the periodic-rescan timer when no rescan root is configured
+      ansible.builtin.systemd:
+        name: photo-slideshow-resize-rescan.timer
+        enabled: false
+        state: stopped
+      when: resize_rescan_root | length == 0
+      failed_when: false  # fine if it was never installed in the first place

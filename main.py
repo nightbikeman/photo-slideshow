@@ -216,6 +216,12 @@ def parse_args() -> argparse.Namespace:
         "whose videos should never live-burst, only ever show their still frame. Repeatable; adds to any "
         "'video_burst_exclude_category' list in the config file. Requires --inference-host.",
     )
+    p.add_argument(
+        "--recent-count",
+        type=int,
+        default=None,
+        help="How many of the most-recently-taken photos the 'n' key filters down to (default: 200).",
+    )
     return p.parse_args()
 
 
@@ -356,6 +362,7 @@ def main():
         resize_port=settings.resize_port,
         video_burst_seconds=settings.video_burst_seconds,
         video_burst_exclude_category=video_burst_exclude_category,
+        recent_count=settings.recent_count,
     )
     window.show()
     sys.exit(app.exec())

@@ -73,6 +73,7 @@ class Settings:
     resize_port: int = 8424
     video_burst_seconds: float = 5.0
     video_burst_exclude_category: list[str] = field(default_factory=list)
+    recent_count: int = 200
 
 
 def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
@@ -131,4 +132,5 @@ def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
         resize_port=int(pick("resize_port", 8424)),
         video_burst_seconds=float(pick("video_burst_seconds", 5.0)),
         video_burst_exclude_category=video_burst_exclude_category,
+        recent_count=int(pick("recent_count", 200)),
     )

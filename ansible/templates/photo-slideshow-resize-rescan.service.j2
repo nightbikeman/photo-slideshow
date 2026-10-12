@@ -1,0 +1,15 @@
+# Managed by Ansible (ansible/install_resize_service.yml) - do not edit by
+# hand, edit the playbook's variables instead and re-run it.
+
+[Unit]
+Description=Rescan the {{ resize_rescan_root }} resize-service root for newly added photos
+After=photo-slideshow-resize.service
+Requisite=photo-slideshow-resize.service
+
+[Service]
+Type=oneshot
+# Cheap: build_index()'s own stat-based cache-hit check means only files
+# that are actually new (or changed) since the last scan get fully
+# processed - an unattended rescan of an unchanged library is just a stat()
+# pass over its files, not a re-read of their content.
+ExecStart=/usr/bin/curl -fsS -X POST "http://localhost:{{ resize_port }}/index/rebuild?root={{ resize_rescan_root }}" -o /dev/null

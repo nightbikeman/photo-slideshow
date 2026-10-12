@@ -92,6 +92,7 @@ routine settings change.
 | `--rebuild-index` | off | Ignore the cached index and rescan every file |
 | `--min-size` | `640` | Skip photos smaller than this on their shortest side (pixels); `0` disables filtering |
 | `--burst-thin-seconds` | `5` | Within a rapid-fire burst or time-lapse, keep roughly one photo every this many seconds, so a single 8000-frame time-lapse doesn't dominate the shuffle; `0` disables thinning |
+| `--recent-count` | `200` | How many of the most-recently-taken photos the `n` key filters down to |
 | `--exclude` | none | Glob pattern (matched against file/directory names) to skip, e.g. `--exclude Trash --exclude 'Screenshot*'`. Repeatable; a matched directory is skipped entirely rather than just its contents being filtered out. Adds to the config file's `exclude` list rather than replacing it |
 | `--active-hours` | none (always active) | Only show the slideshow during this window, e.g. `"07:00-23:00"` (overnight ranges like `"20:00-06:00"` work too); outside it the screen just goes black |
 | `--contact` | none | Optional name/email/URL appended to the User-Agent sent to Nominatim, per its usage policy — helps if you ever hit rate-limit issues |
@@ -163,6 +164,10 @@ routine settings change.
   the row on `--prefs-host` if that's configured)
 - `w` — show/hide a QR code (bottom-right) linking to the independent web
   viewer — a separate, standalone service, not this same photo; see below
+- `n` — filter down to the `--recent-count` most-recently-taken photos (by
+  date, not file-scan time), same badge/clear mechanics as the `f` picker's
+  filters; `n` again (or picking "All photos" via `f`) clears back to the
+  full library
 - `h` — toggle a help overlay listing all of these
 - While casting, a QR code near the top-left links to a mobile web remote
   with buttons for everything above except help — see below

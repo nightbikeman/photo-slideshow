@@ -13,6 +13,10 @@
 #     -e '{"slideshow_exclude": ["Trash", "Screenshots"]}' \
 #     -e slideshow_contact="you@example.com"
 #
+#   # Restart the kiosk daily at 4am so it picks up newly added photos
+#   # (see slideshow_restart_on_calendar below):
+#   ansible-playbook -i inventory.ini install.yml -e slideshow_restart_on_calendar="04:00"
+#
 # Settings are written to ~/.config/photo-slideshow/config.yaml (see
 # ../config.example.yaml for the full set of keys) and the service is
 # restarted automatically whenever that file changes, so re-running this
@@ -103,6 +107,15 @@
     # crash instead (confirmed on the dev machine this was found on).
     slideshow_qt_media_backend: ""
     enable_service: true
+    # A systemd OnCalendar= expression (e.g. "04:00" for daily at 4am) at
+    # which to restart photo-slideshow.service - the only way a
+    # long-running kiosk process ever notices newly added photos, since it
+    # fetches the index once at its own startup and never re-checks (see
+    # main.py/library.py). Most useful alongside a resize-service root
+    # that keeps gaining new photos on its own (see
+    # install_resize_service.yml's resize_rescan_root). Empty (the
+    # default) installs no such timer.
+    slideshow_restart_on_calendar: ""
 
   tasks:
     - name: Install system packages (RedHat/Fedora family)
@@ -242,3 +255,42 @@
         state: restarted
         scope: user
       when: enable_service | bool and photo_slideshow_web_needs_restart
+
+    - name: Install the periodic kiosk-restart oneshot unit
+      ansible.builtin.template:
+        src: photo-slideshow-restart.service.j2
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/photo-slideshow-restart.service"
+        mode: "0644"
+      when: slideshow_restart_on_calendar | length > 0
+      register: restart_unit_file
+
+    - name: Install the periodic kiosk-restart timer
+      ansible.builtin.template:
+        src: photo-slideshow-restart.timer.j2
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/photo-slideshow-restart.timer"
+        mode: "0644"
+      when: slideshow_restart_on_calendar | length > 0
+      register: restart_timer_file
+
+    - name: Reload the systemd user daemon (kiosk-restart units)
+      ansible.builtin.systemd:
+        daemon_reload: true
+        scope: user
+      when: (restart_unit_file.changed | default(false)) or (restart_timer_file.changed | default(false))
+
+    - name: Enable and (re)start the periodic kiosk-restart timer
+      ansible.builtin.systemd:
+        name: photo-slideshow-restart.timer
+        enabled: true
+        state: restarted
+        scope: user
+      when: slideshow_restart_on_calendar | length > 0
+
+    - name: Disable the periodic kiosk-restart timer when no schedule is configured
+      ansible.builtin.systemd:
+        name: photo-slideshow-restart.timer
+        enabled: false
+        state: stopped
+        scope: user
+      when: slideshow_restart_on_calendar | length == 0
+      failed_when: false  # fine if it was never installed in the first place
