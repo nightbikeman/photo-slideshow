@@ -734,7 +734,7 @@ def test_photo_is_delegated_to_a_configured_resize_service(tmp_path):
     resize_root = tmp_path / "resize_root"
     resize_root.mkdir()
     Image.new("RGB", (500, 400)).save(resize_root / "photo0.jpg")
-    resize_srv = ResizeServer(("127.0.0.1", 0), resize_root)
+    resize_srv = ResizeServer(("127.0.0.1", 0), {None: resize_root})
     resize_thread = threading.Thread(target=resize_srv.serve_forever, daemon=True)
     resize_thread.start()
 

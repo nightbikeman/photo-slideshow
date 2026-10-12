@@ -9,7 +9,14 @@ import pytest
 from PIL import Image
 
 from photo_slideshow import indexer
-from photo_slideshow.indexer import PhotoEntry, build_index, filter_by_min_size, read_exif_dump, thin_bursts
+from photo_slideshow.indexer import (
+    PhotoEntry,
+    build_index,
+    dedupe_entries,
+    filter_by_min_size,
+    read_exif_dump,
+    thin_bursts,
+)
 
 try:
     import cv2
@@ -137,6 +144,50 @@ def test_cache_schema_upgrade_backfills_exif_orientation(tmp_path):
     assert entries[0].exif_orientation == 6
 
 
+def test_content_hash_is_populated_and_stable_across_rebuilds(tmp_photo_dir, tmp_path):
+    first = build_index(tmp_photo_dir, tmp_path / "cache.json", rebuild=True)
+    second = build_index(tmp_photo_dir, tmp_path / "cache2.json", rebuild=True)
+
+    entry1 = _by_name(first, "IMG_0001.jpg")
+    entry2 = _by_name(second, "IMG_0001.jpg")
+    assert entry1.content_hash is not None
+    assert entry1.content_hash == entry2.content_hash
+
+    # A genuinely different file gets a different hash.
+    other = _by_name(first, "IMG_0002.jpg")
+    assert other.content_hash != entry1.content_hash
+
+
+def test_content_hash_is_none_for_an_unreadable_file(tmp_path):
+    assert indexer._file_content_hash(tmp_path / "no" / "such" / "file.jpg") is None
+
+
+def test_content_hash_cache_hit_avoids_rehashing(tmp_photo_dir, tmp_path):
+    cache_path = tmp_path / "cache.json"
+    build_index(tmp_photo_dir, cache_path, rebuild=True)
+
+    with patch.object(indexer, "_file_content_hash", wraps=indexer._file_content_hash) as spy:
+        entries = build_index(tmp_photo_dir, cache_path, rebuild=False)
+        assert spy.call_count == 0
+    assert all(e.content_hash is not None for e in entries)
+
+
+def test_cache_schema_upgrade_backfills_content_hash(tmp_photo_dir, tmp_path):
+    """A cache written before `content_hash` existed should be transparently
+    reprocessed for it, the same auto-upgrade mechanism already used for
+    every other field PhotoEntry has gained over time."""
+    cache_path = tmp_path / "cache.json"
+    build_index(tmp_photo_dir, cache_path, rebuild=True)
+
+    old_schema = json.loads(cache_path.read_text())
+    for entry in old_schema:
+        del entry["content_hash"]
+    cache_path.write_text(json.dumps(old_schema))
+
+    entries = build_index(tmp_photo_dir, cache_path, rebuild=False)
+    assert all(e.content_hash is not None for e in entries)
+
+
 def test_min_size_filtering(tmp_photo_dir, tmp_path):
     entries = build_index(tmp_photo_dir, tmp_path / "cache.json", rebuild=True)
 
@@ -179,6 +230,79 @@ def test_thin_bursts_ignores_guessed_dates():
 def test_thin_bursts_disabled_at_zero():
     burst = [_entry(f"burst{i}.jpg", 1000.0 + i) for i in range(10)]
     assert thin_bursts(burst, min_gap_seconds=0) == burst
+
+
+def _hashed_entry(name: str, content_hash: str | None) -> PhotoEntry:
+    return PhotoEntry(path=name, mtime=0, size=1, taken_ts=None, lat=None, lon=None, content_hash=content_hash)
+
+
+def test_dedupe_entries_drops_lower_priority_duplicate():
+    hi = [_hashed_entry("hi/a.jpg", "hash1")]
+    lo = [_hashed_entry("lo/a.jpg", "hash1")]
+
+    merged = dedupe_entries([("hi", hi), ("lo", lo)])
+
+    assert [(name, e.path) for name, e in merged] == [("hi", "hi/a.jpg")]
+
+
+def test_dedupe_entries_drops_duplicate_from_every_lower_priority_root():
+    top = [_hashed_entry("top/a.jpg", "hash1")]
+    mid = [_hashed_entry("mid/a.jpg", "hash1")]
+    bottom = [_hashed_entry("bottom/a.jpg", "hash1")]
+
+    merged = dedupe_entries([("top", top), ("mid", mid), ("bottom", bottom)])
+
+    assert [(name, e.path) for name, e in merged] == [("top", "top/a.jpg")]
+
+
+def test_dedupe_entries_keeps_non_colliding_entries_from_both_roots():
+    hi = [_hashed_entry("hi/a.jpg", "hash1")]
+    lo = [_hashed_entry("lo/b.jpg", "hash2")]
+
+    merged = dedupe_entries([("hi", hi), ("lo", lo)])
+
+    assert {(name, e.path) for name, e in merged} == {("hi", "hi/a.jpg"), ("lo", "lo/b.jpg")}
+
+
+def test_dedupe_entries_never_collapses_entries_with_no_hash():
+    hi = [_hashed_entry("hi/a.jpg", None)]
+    lo = [_hashed_entry("lo/a.jpg", None)]
+
+    merged = dedupe_entries([("hi", hi), ("lo", lo)])
+
+    assert {(name, e.path) for name, e in merged} == {("hi", "hi/a.jpg"), ("lo", "lo/a.jpg")}
+
+
+def test_dedupe_entries_leaves_same_root_duplicates_alone():
+    """Scope check: only cross-root collisions are collapsed - duplicate
+    hashes within one root are unrelated, pre-existing behavior this
+    feature isn't meant to start changing."""
+    hi = [_hashed_entry("hi/a.jpg", "hash1"), _hashed_entry("hi/a_copy.jpg", "hash1")]
+
+    merged = dedupe_entries([("hi", hi)])
+
+    assert {(name, e.path) for name, e in merged} == {("hi", "hi/a.jpg"), ("hi", "hi/a_copy.jpg")}
+
+
+def test_zero_byte_files_are_skipped(tmp_photo_dir, tmp_path):
+    (tmp_photo_dir / "corrupt.jpg").write_bytes(b"")
+    entries = build_index(tmp_photo_dir, tmp_path / "cache.json", rebuild=True)
+    assert "corrupt.jpg" not in {Path(e.path).name for e in entries}
+    assert len(entries) == 3  # the three real fixture photos, corrupt.jpg excluded
+
+
+def test_file_corrupted_to_zero_bytes_after_caching_is_dropped_on_rebuild(tmp_photo_dir, tmp_path):
+    """A file that was fine when first indexed but has since been truncated
+    to 0 bytes (e.g. an interrupted copy) must not keep riding along in the
+    cache just because its old entry still looks complete."""
+    cache_path = tmp_path / "cache.json"
+    build_index(tmp_photo_dir, cache_path, rebuild=True)
+
+    (tmp_photo_dir / "IMG_0001.jpg").write_bytes(b"")
+    entries = build_index(tmp_photo_dir, cache_path, rebuild=False)
+
+    assert "IMG_0001.jpg" not in {Path(e.path).name for e in entries}
+    assert len(entries) == 2
 
 
 def test_exclude_patterns_prune_directories(tmp_photo_dir, tmp_path, monkeypatch):

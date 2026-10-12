@@ -281,13 +281,51 @@ Run it with:
 python3 resize_main.py --root /path/to/the/same/library --port 8424
 ```
 
-`--root` is wherever *this* host actually stores the library - not
-necessarily the client's own path to it (e.g. the client's NFS mount point
-vs. this host's local path to the same files) - since the client sends
-paths relative to its own `dir`, resolved against `--root` here. See
-"Ansible" below for `install_resize_service.yml`, which deploys this to a
-host of your choosing and wires `slideshow_resize_host`/`slideshow_resize_port`
-into the client(s)' config.
+`--root` (a bare path, no name) is wherever *this* host actually stores
+that library - not necessarily the client's own path to it (e.g. the
+client's NFS mount point vs. this host's local path to the same files) -
+since the client sends paths relative to its own `dir`, resolved against
+this one, unprefixed. See "Ansible" below for `install_resize_service.yml`,
+which deploys this to a host of your choosing and wires
+`slideshow_resize_host`/`slideshow_resize_port` into the client(s)' config.
+
+**Serving more than one library root, deduped.** `--root` is repeatable -
+e.g. an Immich server's library alongside an older Google Takeout export of
+the same photos. Only one `--root` may be bare (the *default* root, served
+unprefixed, as above) - every other one must be `NAME=PATH`, and every path
+served from it is prefixed with that `NAME` (e.g. `"immich/sub/photo.jpg"`):
+
+```
+python3 resize_main.py \
+  --root immich=/var/lib/immich/library \
+  --root /path/to/the/takeout/export \
+  --port 8424
+```
+
+Keep whichever root is already deployed (if any) as the bare, default one
+when adding a new named root alongside it, rather than renaming it to e.g.
+`takeout=...` - per-photo hide/rotate preferences are keyed by a photo's
+served path on the prefs service, so renaming an already-deployed root
+would silently orphan *every* preference already saved against it, not
+just the ones for photos that turn out to be duplicates (see just below).
+Keeping it as the unnamed default root means its served paths - and so its
+existing preferences - don't change at all when a new named root joins it.
+
+When the exact same file (by content, not filename) exists under more than
+one root, only the copy from whichever root was listed first is kept - the
+rest are silently dropped from `/index`, so the same photo never shows up
+twice. This only catches byte-identical duplicates: a Takeout copy that was
+re-encoded by Google Photos' "Storage saver" compression won't hash the same
+as an Immich-synced original, so that pair will still show up as two
+separate photos.
+
+A duplicate that does get dropped still orphans its own prefs: if a Takeout
+copy you'd already hidden or rotated turns out to be a duplicate and its
+Immich twin wins, that preference doesn't carry over (different root, so a
+different served path/key) and needs to be redone on the surviving copy.
+This is the one preferences gap this feature doesn't try to avoid - unlike
+the whole-root-renaming case above, which is simply avoidable by following
+the "keep the existing root as the default" guidance.
 
 With `--remote-library` (client-side, see the options table above) set
 alongside `--resize-host`, a client stops reading the library directly at
@@ -640,8 +678,15 @@ install.yml/kiosk.yml:
 
 ```bash
 # add the target host under [photo_slideshow_resize] in inventory.ini first
+# - "" is the default (unprefixed) root
 ansible-playbook -i inventory.ini install_resize_service.yml \
-  -e resize_root=/path/to/the/same/library
+  -e '{"resize_roots": {"": "/path/to/the/same/library"}}'
+
+# a second, named root (e.g. Immich alongside the existing one above),
+# first wins on a duplicate - see "About the resize service" above. Keep
+# the already-deployed root as "" so its existing preferences don't move:
+ansible-playbook -i inventory.ini install_resize_service.yml \
+  -e '{"resize_roots": {"immich": "/var/lib/immich/library", "": "/path/to/the/same/library"}}'
 ```
 
 then point client(s) at it by re-running install.yml/kiosk.yml with

@@ -52,6 +52,7 @@ class PhotoEntry:
     date_is_guess: bool = False  # True when neither Takeout JSON nor EXIF had a date, so file mtime was used instead
     duration_seconds: float | None = None  # videos only, best-effort
     exif_orientation: int = 1  # raw EXIF tag (1-8, 1 = normal); photos only
+    content_hash: str | None = None  # sha256 of the file's bytes, for cross-root dedup (see dedupe_entries)
 
     @property
     def taken_dt(self) -> datetime | None:
@@ -151,6 +152,22 @@ def _is_excluded(name: str, patterns: list[str] | None) -> bool:
         return False
     lname = name.lower()
     return any(fnmatch.fnmatch(lname, pattern.lower()) for pattern in patterns)
+
+
+def _file_content_hash(path: Path, chunk_size: int = 1 << 20) -> str | None:
+    """sha256 over the file's raw bytes, streamed in chunks so a multi-GB
+    video never gets fully loaded into memory. Used by dedupe_entries to
+    recognize the same file appearing under two different library roots
+    (e.g. a Google Takeout export and an Immich library that both contain
+    the same original). Best-effort: unreadable files just don't dedupe."""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(chunk_size), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
 
 
 def _image_dimensions(path: Path) -> tuple[int | None, int | None]:
@@ -470,6 +487,34 @@ def thin_bursts(entries: list[PhotoEntry], min_gap_seconds: float) -> list[Photo
     return [e for e in entries if id(e) in keep_ids]
 
 
+def dedupe_entries(entries_by_root: list[tuple[str | None, list[PhotoEntry]]]) -> list[tuple[str | None, PhotoEntry]]:
+    """Merges entries from multiple library roots (priority = list order,
+    first wins) into one list, dropping an entry if a
+    higher-priority root already has a file with the same `content_hash`
+    (e.g. the same photo present in both an Immich library and an older
+    Google Takeout export). Entries with no hash (unreadable file) always
+    pass through unchanged - never falsely deduped. Only *cross-root*
+    collisions are collapsed; two identical files within the same root are
+    left exactly as they are today, since that's unrelated, pre-existing
+    behavior this feature isn't meant to start changing."""
+    claimed: set[str] = set()
+    merged: list[tuple[str, PhotoEntry]] = []
+    for root_name, entries in entries_by_root:
+        # Collected separately from `claimed` and merged in only after this
+        # root is done, so two entries sharing a hash *within* this same
+        # root don't suppress each other - only a hash already claimed by a
+        # strictly higher-priority (earlier) root does.
+        this_root_hashes: set[str] = set()
+        for entry in entries:
+            if entry.content_hash is not None and entry.content_hash in claimed:
+                continue
+            merged.append((root_name, entry))
+            if entry.content_hash is not None:
+                this_root_hashes.add(entry.content_hash)
+        claimed |= this_root_hashes
+    return merged
+
+
 def filter_by_min_size(entries: list[PhotoEntry], min_size: int) -> list[PhotoEntry]:
     """Drops entries smaller than `min_size` pixels on their shortest side.
     Entries with unknown dimensions are kept (better to show them than to
@@ -540,7 +585,11 @@ def build_index(
             if progress_cb:
                 checked += 1
                 progress_cb(checked, total)
-            if stat is None:
+            if stat is None or stat.st_size == 0:
+                # A 0-byte file (observed in the wild: old GoPro/camcorder
+                # imports truncated by a failed transfer years ago) can
+                # never be decoded - indexing it anyway just means it gets
+                # shuffled into the playlist someday and fails to render.
                 continue
             prior = cached.get(str(path))
             if (
@@ -550,6 +599,7 @@ def build_index(
                 and "date_is_guess" in prior
                 and "duration_seconds" in prior
                 and "exif_orientation" in prior
+                and "content_hash" in prior
                 and prior["mtime"] == stat.st_mtime
                 and prior["size"] == stat.st_size
             ):
@@ -590,11 +640,14 @@ def build_index(
             duration_seconds = None
             orientation = exif_orientation(path)
 
+        content_hash = _file_content_hash(path)
+
         return PhotoEntry(
             path=str(path), mtime=stat.st_mtime, size=stat.st_size,
             taken_ts=taken_ts, lat=lat, lon=lon, width=width, height=height,
             display_path=display_path, is_video=is_video, date_is_guess=date_is_guess,
             duration_seconds=duration_seconds, exif_orientation=orientation,
+            content_hash=content_hash,
         )
 
     if to_process:

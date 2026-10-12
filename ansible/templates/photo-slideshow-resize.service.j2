@@ -9,14 +9,14 @@ After=network.target
 Type=simple
 # Runs as its own unprivileged system account rather than whoever deployed
 # it - a network-facing service (trusted-LAN, no-auth) only needs read
-# access to resize_root (granted via ACL, not broad group/other
+# access to each configured root (granted via ACL, not broad group/other
 # permissions - see install_resize_service.yml) and its own private
 # code/venv/cache directory, nothing else on this host.
 User={{ resize_service_user }}
 Group={{ resize_service_user }}
 Environment=PYTHONUNBUFFERED=1
 WorkingDirectory={{ photo_slideshow_dir }}
-ExecStart={{ photo_slideshow_dir }}/.venv/bin/python3 {{ photo_slideshow_dir }}/resize_main.py --root {{ resize_root }} --port {{ resize_port }}
+ExecStart={{ photo_slideshow_dir }}/.venv/bin/python3 {{ photo_slideshow_dir }}/resize_main.py {% for name, path in resize_roots.items() %}--root {% if name %}{{ name }}={% endif %}{{ path }} {% endfor %}--port {{ resize_port }}
 Restart=always
 RestartSec=5
 # Recycles the process daily regardless of health - defense-in-depth against
