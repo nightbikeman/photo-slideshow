@@ -1,6 +1,8 @@
 import json
 import shutil
+import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -490,3 +492,68 @@ def test_read_video_metadata_dump_against_real_ffprobe(tmp_photo_dir):
     rows = dict(indexer.read_video_metadata_dump(str(video_path)))
     assert any("codec" in name.lower() for name in rows)
     assert rows.get("Video #0 resolution")
+
+
+def _write_quicktime_dated_video(path: Path, creationdate: str):
+    """A video carrying an iPhone-style `com.apple.quicktime.creationdate`
+    tag - cv2's writer can't set container tags, so remux with ffmpeg."""
+    plain = path.with_name("plain_" + path.name)
+    _write_video(plain)
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "quiet", "-y", "-i", str(plain), "-c", "copy",
+            "-movflags", "use_metadata_tags", "-metadata", f"com.apple.quicktime.creationdate={creationdate}",
+            str(path),
+        ],
+        check=True,
+    )
+    plain.unlink()
+
+
+@pytest.mark.skipif(not HAVE_CV2 or shutil.which("ffmpeg") is None, reason="needs opencv and ffmpeg")
+def test_video_date_from_quicktime_creationdate(tmp_photo_dir, tmp_path):
+    _write_quicktime_dated_video(tmp_photo_dir / "IMG_0195.MP4", "2023-06-27T18:19:25+0100")
+
+    entries = build_index(tmp_photo_dir, tmp_path / "cache.json", rebuild=True, thumb_cache_dir=tmp_path / "thumbs")
+    entry = _by_name(entries, "IMG_0195.MP4")
+
+    assert entry.date_is_guess is False
+    assert entry.taken_ts == datetime.fromisoformat("2023-06-27T17:19:25+00:00").timestamp()
+    assert entry.video_date_probed is True
+
+
+@pytest.mark.skipif(not HAVE_CV2 or shutil.which("ffmpeg") is None, reason="needs opencv and ffmpeg")
+def test_video_date_backfilled_for_cached_guess_without_full_reprocess(tmp_photo_dir, tmp_path):
+    """A video cached with an mtime guess before QuickTime dates were read
+    gets just that tag probed, not a full reprocess (re-hash etc.)."""
+    _write_quicktime_dated_video(tmp_photo_dir / "IMG_0195.MP4", "2023-06-27T18:19:25+0100")
+    cache_path = tmp_path / "cache.json"
+    build_index(tmp_photo_dir, cache_path, rebuild=True, thumb_cache_dir=tmp_path / "thumbs")
+
+    old_cache = json.loads(cache_path.read_text())
+    for entry in old_cache:
+        if entry["is_video"]:
+            entry["taken_ts"], entry["date_is_guess"] = entry["mtime"], True
+            del entry["video_date_probed"]
+    cache_path.write_text(json.dumps(old_cache))
+
+    with patch.object(indexer, "_file_content_hash", wraps=indexer._file_content_hash) as spy:
+        entries = build_index(tmp_photo_dir, cache_path, rebuild=False, thumb_cache_dir=tmp_path / "thumbs")
+        assert spy.call_count == 0
+    entry = _by_name(entries, "IMG_0195.MP4")
+    assert entry.date_is_guess is False
+    assert entry.taken_dt.year == 2023
+
+    with patch.object(indexer, "_quicktime_creation_ts") as probe:
+        build_index(tmp_photo_dir, cache_path, rebuild=False, thumb_cache_dir=tmp_path / "thumbs")
+        probe.assert_not_called()  # result was persisted, not re-probed every launch
+
+
+def test_quicktime_creation_ts_without_ffprobe_is_retried_later():
+    with patch.object(indexer.shutil, "which", return_value=None):
+        assert indexer._quicktime_creation_ts(Path("/any.mp4")) == (None, False)
+
+
+@pytest.mark.skipif(shutil.which("ffprobe") is None, reason="ffprobe not installed")
+def test_quicktime_creation_ts_absent_tag(tmp_path):
+    assert indexer._quicktime_creation_ts(tmp_path / "missing.mp4") == (None, True)

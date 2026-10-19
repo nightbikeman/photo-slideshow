@@ -49,10 +49,11 @@ class PhotoEntry:
     height: int | None = None
     display_path: str | None = None  # for videos: the extracted still-frame thumbnail; None means use `path`
     is_video: bool = False
-    date_is_guess: bool = False  # True when neither Takeout JSON nor EXIF had a date, so file mtime was used instead
+    date_is_guess: bool = False  # True when neither Takeout JSON nor EXIF/QuickTime metadata had a date, so file mtime was used instead
     duration_seconds: float | None = None  # videos only, best-effort
     exif_orientation: int = 1  # raw EXIF tag (1-8, 1 = normal); photos only
     content_hash: str | None = None  # sha256 of the file's bytes, for cross-root dedup (see dedupe_entries)
+    video_date_probed: bool = False  # videos only: ffprobe has been asked for a QuickTime creation date (see _quicktime_creation_ts)
 
     @property
     def taken_dt(self) -> datetime | None:
@@ -135,7 +136,8 @@ def build_relative_index(entries: list[PhotoEntry], root: Path | None) -> dict[s
 
 def format_date(entry: PhotoEntry) -> str:
     """Human-readable date, with a trailing '*' when it's a guess (file
-    mtime, because neither Takeout JSON nor EXIF had a real date)."""
+    mtime, because neither Takeout JSON nor EXIF/QuickTime metadata had a
+    real date)."""
     if not entry.taken_dt:
         return ""
     date_str = f"{entry.taken_dt.strftime('%B')} {entry.taken_dt.day}, {entry.taken_dt.year}"
@@ -241,6 +243,31 @@ def _video_duration(path: Path) -> float | None:
     except Exception:
         pass
     return None
+
+
+def _quicktime_creation_ts(path: Path) -> tuple[float | None, bool]:
+    """Reads a video's `com.apple.quicktime.creationdate` container tag
+    (written by iPhones, e.g. "2023-06-27T18:19:25+0100" - local capture
+    time with its UTC offset) via ffprobe. Returns (taken_ts, probed):
+    `probed` is False only when ffprobe isn't available at all, so the
+    caller knows to try again on a later run rather than recording that
+    this video has no such tag."""
+    if shutil.which("ffprobe") is None:
+        return None, False
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe", "-v", "quiet", "-print_format", "json",
+                "-show_entries", "format_tags=com.apple.quicktime.creationdate", str(path),
+            ],
+            capture_output=True, text=True, timeout=10,
+        )
+        raw = json.loads(result.stdout).get("format", {}).get("tags", {}).get("com.apple.quicktime.creationdate")
+        if raw:
+            return datetime.fromisoformat(raw).timestamp(), True
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+        pass
+    return None, True
 
 
 def _exif_metadata(path: Path) -> tuple[float | None, float | None, float | None]:
@@ -574,6 +601,7 @@ def build_index(
 
     entries: list[PhotoEntry] = []
     to_process: list[tuple[Path, os.stat_result]] = []
+    needs_video_date: list[PhotoEntry] = []
     stat_workers = max_workers or min(32, (os.cpu_count() or 4) * 4)
     checked = 0
     with ThreadPoolExecutor(max_workers=stat_workers) as executor:
@@ -603,9 +631,25 @@ def build_index(
                 and prior["mtime"] == stat.st_mtime
                 and prior["size"] == stat.st_size
             ):
-                entries.append(PhotoEntry(**prior))
+                entry = PhotoEntry(**prior)
+                entries.append(entry)
+                if entry.is_video and entry.date_is_guess and not entry.video_date_probed:
+                    needs_video_date.append(entry)
             else:
                 to_process.append((path, stat))
+
+    if needs_video_date:
+        # Videos cached before QuickTime creation dates were read (or while
+        # ffprobe was missing) still carry an mtime guess - probe just
+        # that one tag rather than fully reprocessing (re-hashing) them.
+        def probe_video_date(entry: PhotoEntry):
+            ts, probed = _quicktime_creation_ts(Path(entry.path))
+            entry.video_date_probed = probed
+            if ts is not None:
+                entry.taken_ts, entry.date_is_guess = ts, False
+
+        with ThreadPoolExecutor(max_workers=stat_workers) as executor:
+            list(executor.map(probe_video_date, needs_video_date))
 
     json_title_index_cache: dict[Path, dict[str, Path]] = {}
 
@@ -625,6 +669,10 @@ def build_index(
             taken_ts = taken_ts or exif_ts
             lat = lat if lat is not None else exif_lat
             lon = lon if lon is not None else exif_lon
+
+        video_date_probed = False
+        if is_video and taken_ts is None:
+            taken_ts, video_date_probed = _quicktime_creation_ts(path)
 
         date_is_guess = taken_ts is None
         if date_is_guess:
@@ -647,7 +695,7 @@ def build_index(
             taken_ts=taken_ts, lat=lat, lon=lon, width=width, height=height,
             display_path=display_path, is_video=is_video, date_is_guess=date_is_guess,
             duration_seconds=duration_seconds, exif_orientation=orientation,
-            content_hash=content_hash,
+            content_hash=content_hash, video_date_probed=video_date_probed,
         )
 
     if to_process:

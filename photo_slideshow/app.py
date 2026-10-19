@@ -1438,7 +1438,7 @@ class SlideshowWindow(QWidget):
             f"File: {entry.path}",
             f"Dimensions: {entry.width} x {entry.height}" if entry.width else "Dimensions: unknown",
             f"Taken: {entry.taken_dt.isoformat() if entry.taken_dt else 'unknown'}"
-            + (" (guessed from file date, not EXIF/Takeout)" if entry.date_is_guess else ""),
+            + (" (guessed from file date, not EXIF/Takeout/QuickTime)" if entry.date_is_guess else ""),
         ]
         if entry.lat is not None and entry.lon is not None:
             lines.append(f"GPS: {entry.lat:.6f}, {entry.lon:.6f}")
