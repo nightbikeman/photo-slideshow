@@ -14,6 +14,7 @@ from photo_slideshow import indexer
 from photo_slideshow.indexer import (
     PhotoEntry,
     build_index,
+    cap_timelapses,
     dedupe_entries,
     filter_by_min_size,
     read_exif_dump,
@@ -232,6 +233,61 @@ def test_thin_bursts_ignores_guessed_dates():
 def test_thin_bursts_disabled_at_zero():
     burst = [_entry(f"burst{i}.jpg", 1000.0 + i) for i in range(10)]
     assert thin_bursts(burst, min_gap_seconds=0) == burst
+
+
+def _timelapse(prefix: str, start: float, count: int, gap: float) -> list[PhotoEntry]:
+    return [_entry(f"{prefix}{i}.jpg", start + i * gap) for i in range(count)]
+
+
+def test_cap_timelapses_keeps_evenly_spaced_frames_including_ends():
+    lapse = _timelapse("lapse", 1000.0, 100, 10.0)
+    capped = cap_timelapses(lapse, max_frames=5)
+
+    assert [e.taken_ts for e in capped] == [1000.0, 1250.0, 1500.0, 1740.0, 1990.0]
+
+
+def test_cap_timelapses_leaves_irregular_sessions_alone():
+    # A busy ordinary session: 100 photos all within 2 minutes of each
+    # other, but at wildly varying intervals - not an intervalometer.
+    gaps = [2, 45, 7, 90, 15, 3, 60, 25, 110, 5]
+    ts, session = 1000.0, []
+    for i in range(100):
+        session.append(_entry(f"party{i}.jpg", ts))
+        ts += gaps[i % len(gaps)]
+    assert cap_timelapses(session, max_frames=5) == session
+
+
+def test_cap_timelapses_leaves_short_regular_runs_alone():
+    short = _timelapse("short", 1000.0, 29, 10.0)
+    assert cap_timelapses(short, max_frames=5) == short
+
+
+def test_cap_timelapses_splits_runs_on_long_gaps():
+    # Two separate time-lapses an hour apart are capped independently.
+    first = _timelapse("a", 1000.0, 50, 10.0)
+    second = _timelapse("b", 1000.0 + 3600, 50, 10.0)
+    capped = cap_timelapses(first + second, max_frames=3)
+
+    assert [Path(e.path).name for e in capped] == ["a0.jpg", "a24.jpg", "a49.jpg", "b0.jpg", "b24.jpg", "b49.jpg"]
+
+
+def test_cap_timelapses_ignores_guessed_dates():
+    guessed = [_entry(f"import{i}.jpg", 5000.0 + i * 10, date_is_guess=True) for i in range(100)]
+    assert cap_timelapses(guessed, max_frames=5) == guessed
+
+
+def test_cap_timelapses_preserves_input_order_and_other_entries():
+    lapse = _timelapse("lapse", 1000.0, 40, 10.0)
+    others = [_entry("old.jpg", 10.0), _entry("guess.jpg", 1005.0, date_is_guess=True)]
+    mixed = [others[0]] + lapse[::-1] + [others[1]]
+    capped = cap_timelapses(mixed, max_frames=2)
+
+    assert [Path(e.path).name for e in capped] == ["old.jpg", "lapse39.jpg", "lapse0.jpg", "guess.jpg"]
+
+
+def test_cap_timelapses_disabled_at_zero():
+    lapse = _timelapse("lapse", 1000.0, 100, 10.0)
+    assert cap_timelapses(lapse, max_frames=0) == lapse
 
 
 def _hashed_entry(name: str, content_hash: str | None) -> PhotoEntry:

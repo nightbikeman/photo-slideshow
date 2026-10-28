@@ -42,6 +42,7 @@
     slideshow_fade_ms: 600
     slideshow_min_size: 640
     slideshow_burst_thin_seconds: 5
+    slideshow_timelapse_max_frames: 20
     slideshow_exclude: []
     slideshow_active_hours: ""
     slideshow_contact: ""

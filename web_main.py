@@ -25,7 +25,7 @@ from photo_slideshow.classify import ClassifyService
 from photo_slideshow.config import load_config, resolve_settings
 from photo_slideshow.download_server import local_ip
 from photo_slideshow.geocode import load_cache
-from photo_slideshow.indexer import build_index, build_relative_index, filter_by_min_size, thin_bursts
+from photo_slideshow.indexer import build_index, build_relative_index, cap_timelapses, filter_by_min_size, thin_bursts
 from photo_slideshow.inference import InferenceService
 from photo_slideshow.library import load_remote_entries
 from photo_slideshow.prefs import load_prefs
@@ -49,6 +49,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--burst-thin-seconds", type=float, default=None,
         help="Within a rapid-fire burst or time-lapse, keep roughly one photo every this many seconds (default: 5). Use 0 to disable.",
+    )
+    p.add_argument(
+        "--timelapse-max-frames", type=int, default=None,
+        help="Keep at most this many evenly spaced frames from each detected time-lapse (default: 20). Use 0 to disable.",
     )
     p.add_argument(
         "--exclude", action="append", default=None,
@@ -140,6 +144,7 @@ def main():
 
     entries = filter_by_min_size(entries, settings.min_size)
     entries = thin_bursts(entries, settings.burst_thin_seconds)
+    entries = cap_timelapses(entries, settings.timelapse_max_frames)
 
     prefs_path = settings.cache_dir / "photo-prefs.json"
     prefs_client = PrefsClient(settings.prefs_host, settings.prefs_port) if settings.prefs_host else None

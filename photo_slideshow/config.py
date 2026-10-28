@@ -50,6 +50,7 @@ class Settings:
     rebuild_index: bool = False
     min_size: int = 640
     burst_thin_seconds: float = 5.0
+    timelapse_max_frames: int = 20
     contact: str | None = None
     exclude: list[str] = field(default_factory=list)
     active_hours: tuple[time, time] | None = None
@@ -109,6 +110,7 @@ def resolve_settings(args: argparse.Namespace, config: dict) -> Settings:
         rebuild_index=bool(pick("rebuild_index", False)),
         min_size=int(pick("min_size", 640)),
         burst_thin_seconds=float(pick("burst_thin_seconds", 5.0)),
+        timelapse_max_frames=int(pick("timelapse_max_frames", 20)),
         contact=pick("contact", None),
         exclude=exclude,
         active_hours=parse_active_hours(active_hours_spec),

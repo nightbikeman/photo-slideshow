@@ -25,7 +25,7 @@ from PySide6.QtWidgets import QApplication
 
 from photo_slideshow.app import SlideshowWindow
 from photo_slideshow.config import load_config, resolve_settings
-from photo_slideshow.indexer import build_index, filter_by_min_size, thin_bursts
+from photo_slideshow.indexer import build_index, cap_timelapses, filter_by_min_size, thin_bursts
 from photo_slideshow.library import load_remote_entries
 from photo_slideshow.prefs import load_prefs
 from photo_slideshow.prefs_client import PrefsClient, load_remote_prefs
@@ -61,6 +61,12 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=None,
         help="Within a rapid-fire burst or time-lapse, keep roughly one photo every this many seconds so it doesn't dominate the shuffle (default: 5). Use 0 to disable.",
+    )
+    p.add_argument(
+        "--timelapse-max-frames",
+        type=int,
+        default=None,
+        help="Keep at most this many evenly spaced frames from each detected time-lapse (default: 20). Use 0 to disable.",
     )
     p.add_argument(
         "--exclude",
@@ -303,6 +309,12 @@ def main():
     thinned = before - len(entries)
     if thinned:
         print(f"Thinned {thinned} photo(s) from dense time-lapse/burst sequences (kept ~1 every {settings.burst_thin_seconds:g}s).")
+
+    before = len(entries)
+    entries = cap_timelapses(entries, settings.timelapse_max_frames)
+    capped = before - len(entries)
+    if capped:
+        print(f"Capped {capped} time-lapse frame(s) (max {settings.timelapse_max_frames} per time-lapse).")
 
     if hidden_paths:
         before = len(entries)

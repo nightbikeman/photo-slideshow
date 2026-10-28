@@ -514,6 +514,60 @@ def thin_bursts(entries: list[PhotoEntry], min_gap_seconds: float) -> list[Photo
     return [e for e in entries if id(e) in keep_ids]
 
 
+TIMELAPSE_RUN_GAP_SECONDS = 120.0  # photos closer together than this belong to the same run
+TIMELAPSE_MIN_RUN = 30  # shorter runs are never treated as time-lapses
+TIMELAPSE_MIN_REGULARITY = 0.8  # fraction of a run's gaps within ±20% of its median gap
+
+
+def _run_regularity(run: list[PhotoEntry]) -> float:
+    gaps = sorted(b.taken_ts - a.taken_ts for a, b in zip(run, run[1:]))
+    median = gaps[len(gaps) // 2]
+    tolerance = max(1.0, 0.2 * median)
+    return sum(1 for g in gaps if abs(g - median) <= tolerance) / len(gaps)
+
+
+def cap_timelapses(entries: list[PhotoEntry], max_frames: int) -> list[PhotoEntry]:
+    """Keeps at most `max_frames` evenly spaced frames (first and last
+    included) from each time-lapse, so one is a single event in the shuffle
+    rather than hundreds of near-identical slides. thin_bursts only limits
+    density - a 90-minute 1fps GoPro time-lapse still leaves ~1000 frames
+    after it, and one shot every 10s+ isn't touched at all.
+
+    A time-lapse is a run of at least TIMELAPSE_MIN_RUN photos, each within
+    TIMELAPSE_RUN_GAP_SECONDS of the previous, whose gaps are near-constant
+    (TIMELAPSE_MIN_REGULARITY). The regularity check is what spares busy
+    ordinary sessions (a party, a day out): their gaps vary widely, while an
+    intervalometer's don't - on the real library, time-lapses scored 0.93+
+    and the busiest ordinary sessions 0.35 or less. Like thin_bursts, only
+    photos with a real captured timestamp are considered. `max_frames <= 0`
+    disables capping entirely."""
+    if max_frames <= 0:
+        return entries
+
+    timed = sorted(
+        (e for e in entries if e.taken_ts is not None and not e.date_is_guess),
+        key=lambda e: e.taken_ts,
+    )
+    runs: list[list[PhotoEntry]] = []
+    for e in timed:
+        if runs and e.taken_ts - runs[-1][-1].taken_ts <= TIMELAPSE_RUN_GAP_SECONDS:
+            runs[-1].append(e)
+        else:
+            runs.append([e])
+
+    drop_ids: set[int] = set()
+    for run in runs:
+        if len(run) < TIMELAPSE_MIN_RUN or len(run) <= max_frames or _run_regularity(run) < TIMELAPSE_MIN_REGULARITY:
+            continue
+        if max_frames == 1:
+            keep = {0}
+        else:
+            keep = {round(i * (len(run) - 1) / (max_frames - 1)) for i in range(max_frames)}
+        drop_ids |= {id(e) for i, e in enumerate(run) if i not in keep}
+
+    return [e for e in entries if id(e) not in drop_ids]
+
+
 def dedupe_entries(entries_by_root: list[tuple[str | None, list[PhotoEntry]]]) -> list[tuple[str | None, PhotoEntry]]:
     """Merges entries from multiple library roots (priority = list order,
     first wins) into one list, dropping an entry if a

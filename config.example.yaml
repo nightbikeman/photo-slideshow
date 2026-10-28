@@ -22,6 +22,10 @@ min_size: 640
 # many seconds so it doesn't dominate the random shuffle. 0 disables.
 burst_thin_seconds: 5
 
+# Keep at most this many evenly spaced frames from each detected time-lapse
+# (a long run of photos taken at a near-constant interval). 0 disables.
+timelapse_max_frames: 20
+
 # How many of the most-recently-taken photos the 'n' key filters down to.
 # recent_count: 200
 

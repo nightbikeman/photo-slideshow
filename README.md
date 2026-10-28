@@ -92,6 +92,7 @@ routine settings change.
 | `--rebuild-index` | off | Ignore the cached index and rescan every file |
 | `--min-size` | `640` | Skip photos smaller than this on their shortest side (pixels); `0` disables filtering |
 | `--burst-thin-seconds` | `5` | Within a rapid-fire burst or time-lapse, keep roughly one photo every this many seconds, so a single 8000-frame time-lapse doesn't dominate the shuffle; `0` disables thinning |
+| `--timelapse-max-frames` | `20` | Keep at most this many evenly spaced frames from each detected time-lapse (30+ photos taken at a near-constant interval, each within 2 minutes of the last), so a long time-lapse counts as one event in the shuffle; `0` disables |
 | `--recent-count` | `200` | How many of the most-recently-taken photos the `n` key filters down to |
 | `--exclude` | none | Glob pattern (matched against file/directory names) to skip, e.g. `--exclude Trash --exclude 'Screenshot*'`. Repeatable; a matched directory is skipped entirely rather than just its contents being filtered out. Adds to the config file's `exclude` list rather than replacing it |
 | `--active-hours` | none (always active) | Only show the slideshow during this window, e.g. `"07:00-23:00"` (overnight ranges like `"20:00-06:00"` work too); outside it the screen just goes black |
