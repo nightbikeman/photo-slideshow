@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime
 from pathlib import Path
 
@@ -55,7 +55,7 @@ class PhotoEntry:
     exif_orientation: int = 1  # raw EXIF tag (1-8, 1 = normal); photos only
     content_hash: str | None = None  # sha256 of the file's bytes, for cross-root dedup (see dedupe_entries)
     video_date_probed: bool = False  # videos only: ffprobe has been asked for a QuickTime creation date (see _quicktime_tags)
-    video_location_probed: bool = False  # videos only: ditto for an ISO 6709 location tag (see _quicktime_tags)
+    video_location_probe_version: int = 0  # videos only: VIDEO_LOCATION_PROBE_VERSION last probed for a location tag, 0 = never (see _quicktime_tags)
 
     @property
     def taken_dt(self) -> datetime | None:
@@ -247,6 +247,10 @@ def _video_duration(path: Path) -> float | None:
     return None
 
 
+# Bump whenever location-tag reading changes, so already-cached videos with
+# no location get re-probed once (see build_index) - e.g. 2 = accept
+# Android's non-zero-padded coordinates ("+51.4888-2.7597/").
+VIDEO_LOCATION_PROBE_VERSION = 2
 _ISO6709_RE = re.compile(r"^([+-])(\d+)(\.\d+)?([+-])(\d+)(\.\d+)?")
 # Container tags holding an ISO 6709 location, in priority order - iPhones
 # write the first, Android the other two.
@@ -256,12 +260,14 @@ _VIDEO_LOCATION_TAGS = ("com.apple.quicktime.location.ISO6709", "location", "loc
 def _iso6709_coordinate(sign: str, whole: str, frac: str | None, degree_digits: int) -> float | None:
     """One ISO 6709 coordinate - whole-part length says which form it's in:
     degrees, degrees+minutes, or degrees+minutes+seconds, the last
-    component carrying any decimal fraction."""
+    component carrying any decimal fraction. Degrees may be shorter than
+    the standard's zero-padded width - Android writes "-2.7597", not
+    "-002.7597"."""
     extra = len(whole) - degree_digits
-    if extra not in (0, 2, 4):
+    if extra not in (2, 4) and extra > 0:
         return None
-    last = float(whole[-2:] + (frac or "")) if extra else float(whole + (frac or ""))
-    if extra == 0:
+    last = float(whole[-2:] + (frac or "")) if extra > 0 else float(whole + (frac or ""))
+    if extra <= 0:
         value = last
     elif extra == 2:
         value = int(whole[:degree_digits]) + last / 60
@@ -661,6 +667,9 @@ def filter_by_min_size(entries: list[PhotoEntry], min_size: int) -> list[PhotoEn
     ]
 
 
+_ENTRY_FIELDS = {f.name for f in fields(PhotoEntry)}
+
+
 def build_index(
     root: Path,
     cache_path: Path,
@@ -737,11 +746,13 @@ def build_index(
                 and prior["mtime"] == stat.st_mtime
                 and prior["size"] == stat.st_size
             ):
-                entry = PhotoEntry(**prior)
+                # Unknown keys dropped (e.g. a field a newer/older version
+                # removed), same as resize_client.entry_from_dict.
+                entry = PhotoEntry(**{k: v for k, v in prior.items() if k in _ENTRY_FIELDS})
                 entries.append(entry)
                 if entry.is_video and (
                     (entry.date_is_guess and not entry.video_date_probed)
-                    or (entry.lat is None and not entry.video_location_probed)
+                    or (entry.lat is None and entry.video_location_probe_version < VIDEO_LOCATION_PROBE_VERSION)
                 ):
                     needs_video_tags.append(entry)
             else:
@@ -754,7 +765,9 @@ def build_index(
         # reprocessing (re-hashing) them, filling only what's missing.
         def probe_video_tags(entry: PhotoEntry):
             ts, lat, lon, probed = _quicktime_tags(Path(entry.path))
-            entry.video_date_probed = entry.video_location_probed = probed
+            entry.video_date_probed = probed
+            if probed:
+                entry.video_location_probe_version = VIDEO_LOCATION_PROBE_VERSION
             if ts is not None and entry.date_is_guess:
                 entry.taken_ts, entry.date_is_guess = ts, False
             if lat is not None and entry.lat is None:
@@ -812,7 +825,8 @@ def build_index(
             display_path=display_path, is_video=is_video, date_is_guess=date_is_guess,
             duration_seconds=duration_seconds, exif_orientation=orientation,
             content_hash=content_hash,
-            video_date_probed=video_tags_probed, video_location_probed=video_tags_probed,
+            video_date_probed=video_tags_probed,
+            video_location_probe_version=VIDEO_LOCATION_PROBE_VERSION if video_tags_probed else 0,
         )
 
     if to_process:

@@ -628,6 +628,8 @@ def test_quicktime_tags_absent_tag(tmp_path):
     ("+51.5074-000.1278/", (51.5074, -0.1278)),  # Android-style, no altitude
     ("+3606.708-00529.946/", (36.1118, -5.4991)),  # degrees + decimal minutes
     ("+360642.48-0052956.76/", (36.1118, -5.4991)),  # degrees, minutes + decimal seconds
+    ("+51.4888-2.7597/", (51.4888, -2.7597)),  # real Pixel 7 tag - Android doesn't zero-pad
+    ("+5.5+100.0/", (5.5, 100.0)),
 ])
 def test_parse_iso6709(value, expected):
     lat, lon = indexer._parse_iso6709(value)
@@ -673,7 +675,7 @@ def test_video_location_from_iso6709_tag(tmp_photo_dir, tmp_path):
     entry = _by_name(entries, "IMG_8993.MP4")
 
     assert (entry.lat, entry.lon) == pytest.approx((36.1118, -5.4991))
-    assert entry.video_location_probed is True
+    assert entry.video_location_probe_version == indexer.VIDEO_LOCATION_PROBE_VERSION
 
 
 @pytest.mark.skipif(not HAVE_CV2 or shutil.which("ffmpeg") is None, reason="needs opencv and ffmpeg")
@@ -692,9 +694,10 @@ def test_video_takeout_location_wins_over_iso6709_tag(tmp_photo_dir, tmp_path):
 
 @pytest.mark.skipif(not HAVE_CV2 or shutil.which("ffmpeg") is None, reason="needs opencv and ffmpeg")
 def test_video_location_backfilled_for_cached_entry_without_full_reprocess(tmp_photo_dir, tmp_path):
-    """A video cached before location tags were read - its date already
-    probed (video_date_probed=True), no video_location_probed key at all -
-    gets just its tags re-probed, once, not a full reprocess."""
+    """A video cached before location tags were read (or by an older,
+    since-fixed parser) - its date already probed, an obsolete
+    video_location_probed key and no video_location_probe_version - loads
+    fine and gets just its tags re-probed, once, not a full reprocess."""
     _write_quicktime_dated_video(
         tmp_photo_dir / "IMG_8993.MP4", "2022-08-16T12:59:34+0200", "+36.1118-005.4991+144.647/"
     )
@@ -705,7 +708,8 @@ def test_video_location_backfilled_for_cached_entry_without_full_reprocess(tmp_p
     for entry in old_cache:
         if entry["is_video"]:
             entry["lat"] = entry["lon"] = None
-            del entry["video_location_probed"]
+            del entry["video_location_probe_version"]
+            entry["video_location_probed"] = True  # the field this replaced
     cache_path.write_text(json.dumps(old_cache))
 
     with patch.object(indexer, "_file_content_hash", wraps=indexer._file_content_hash) as spy:
