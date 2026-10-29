@@ -550,16 +550,21 @@ def test_read_video_metadata_dump_against_real_ffprobe(tmp_photo_dir):
     assert rows.get("Video #0 resolution")
 
 
-def _write_quicktime_dated_video(path: Path, creationdate: str):
-    """A video carrying an iPhone-style `com.apple.quicktime.creationdate`
-    tag - cv2's writer can't set container tags, so remux with ffmpeg."""
+def _write_quicktime_dated_video(path: Path, creationdate: str | None = None, iso6709: str | None = None):
+    """A video carrying iPhone-style `com.apple.quicktime.creationdate`
+    and/or `com.apple.quicktime.location.ISO6709` tags - cv2's writer can't
+    set container tags, so remux with ffmpeg."""
     plain = path.with_name("plain_" + path.name)
     _write_video(plain)
+    metadata = []
+    if creationdate:
+        metadata += ["-metadata", f"com.apple.quicktime.creationdate={creationdate}"]
+    if iso6709:
+        metadata += ["-metadata", f"com.apple.quicktime.location.ISO6709={iso6709}"]
     subprocess.run(
         [
             "ffmpeg", "-v", "quiet", "-y", "-i", str(plain), "-c", "copy",
-            "-movflags", "use_metadata_tags", "-metadata", f"com.apple.quicktime.creationdate={creationdate}",
-            str(path),
+            "-movflags", "use_metadata_tags", *metadata, str(path),
         ],
         check=True,
     )
@@ -600,16 +605,127 @@ def test_video_date_backfilled_for_cached_guess_without_full_reprocess(tmp_photo
     assert entry.date_is_guess is False
     assert entry.taken_dt.year == 2023
 
-    with patch.object(indexer, "_quicktime_creation_ts") as probe:
+    with patch.object(indexer, "_quicktime_tags") as probe:
         build_index(tmp_photo_dir, cache_path, rebuild=False, thumb_cache_dir=tmp_path / "thumbs")
         probe.assert_not_called()  # result was persisted, not re-probed every launch
 
 
-def test_quicktime_creation_ts_without_ffprobe_is_retried_later():
+def test_quicktime_tags_without_ffprobe_is_retried_later():
     with patch.object(indexer.shutil, "which", return_value=None):
-        assert indexer._quicktime_creation_ts(Path("/any.mp4")) == (None, False)
+        assert indexer._quicktime_tags(Path("/any.mp4")) == (None, None, None, False)
 
 
 @pytest.mark.skipif(shutil.which("ffprobe") is None, reason="ffprobe not installed")
-def test_quicktime_creation_ts_absent_tag(tmp_path):
-    assert indexer._quicktime_creation_ts(tmp_path / "missing.mp4") == (None, True)
+def test_quicktime_tags_absent_tag(tmp_path):
+    assert indexer._quicktime_tags(tmp_path / "missing.mp4") == (None, None, None, True)
+
+
+# -- video location (ISO 6709 container tag) ---------------------------------
+
+@pytest.mark.parametrize("value, expected", [
+    ("+36.1118-005.4991+144.647/", (36.1118, -5.4991)),  # real iPhone tag (IMG_8993.MP4)
+    ("-33.8688+151.2093/", (-33.8688, 151.2093)),
+    ("+51.5074-000.1278/", (51.5074, -0.1278)),  # Android-style, no altitude
+    ("+3606.708-00529.946/", (36.1118, -5.4991)),  # degrees + decimal minutes
+    ("+360642.48-0052956.76/", (36.1118, -5.4991)),  # degrees, minutes + decimal seconds
+])
+def test_parse_iso6709(value, expected):
+    lat, lon = indexer._parse_iso6709(value)
+    assert lat == pytest.approx(expected[0], abs=1e-4)
+    assert lon == pytest.approx(expected[1], abs=1e-4)
+
+
+@pytest.mark.parametrize("value", ["", "garbage", "+00.0000+000.0000/", "+91.0+000.0/", "+10.0+181.0/", "+123.4+005.0/"])
+def test_parse_iso6709_rejects_unusable(value):
+    assert indexer._parse_iso6709(value) is None
+
+
+def _fake_ffprobe(tags: dict):
+    return subprocess.CompletedProcess(args=[], returncode=0, stdout=json.dumps({"format": {"tags": tags}}), stderr="")
+
+
+def test_quicktime_tags_reads_iphone_date_and_location():
+    tags = {  # verbatim from IMG_8993.MP4
+        "com.apple.quicktime.location.ISO6709": "+36.1118-005.4991+144.647/",
+        "com.apple.quicktime.creationdate": "2022-08-16T12:59:34+0200",
+    }
+    with patch.object(indexer.shutil, "which", return_value="/usr/bin/ffprobe"), \
+            patch.object(indexer.subprocess, "run", return_value=_fake_ffprobe(tags)):
+        taken_ts, lat, lon, probed = indexer._quicktime_tags(Path("/IMG_8993.MP4"))
+    assert taken_ts == datetime.fromisoformat("2022-08-16T10:59:34+00:00").timestamp()
+    assert (lat, lon) == pytest.approx((36.1118, -5.4991))
+    assert probed is True
+
+
+def test_quicktime_tags_reads_android_location_tag():
+    with patch.object(indexer.shutil, "which", return_value="/usr/bin/ffprobe"), \
+            patch.object(indexer.subprocess, "run", return_value=_fake_ffprobe({"location": "+51.5074-000.1278/"})):
+        taken_ts, lat, lon, _ = indexer._quicktime_tags(Path("/VID_0001.mp4"))
+    assert taken_ts is None
+    assert (lat, lon) == pytest.approx((51.5074, -0.1278))
+
+
+@pytest.mark.skipif(not HAVE_CV2 or shutil.which("ffmpeg") is None, reason="needs opencv and ffmpeg")
+def test_video_location_from_iso6709_tag(tmp_photo_dir, tmp_path):
+    _write_quicktime_dated_video(tmp_photo_dir / "IMG_8993.MP4", iso6709="+36.1118-005.4991+144.647/")
+
+    entries = build_index(tmp_photo_dir, tmp_path / "cache.json", rebuild=True, thumb_cache_dir=tmp_path / "thumbs")
+    entry = _by_name(entries, "IMG_8993.MP4")
+
+    assert (entry.lat, entry.lon) == pytest.approx((36.1118, -5.4991))
+    assert entry.video_location_probed is True
+
+
+@pytest.mark.skipif(not HAVE_CV2 or shutil.which("ffmpeg") is None, reason="needs opencv and ffmpeg")
+def test_video_takeout_location_wins_over_iso6709_tag(tmp_photo_dir, tmp_path):
+    video = tmp_photo_dir / "IMG_8993.MP4"
+    _write_quicktime_dated_video(video, iso6709="+36.1118-005.4991+144.647/")
+    video.with_name(video.name + ".json").write_text(json.dumps({
+        "title": video.name, "geoData": {"latitude": 48.8584, "longitude": 2.2945},
+    }))
+
+    entries = build_index(tmp_photo_dir, tmp_path / "cache.json", rebuild=True, thumb_cache_dir=tmp_path / "thumbs")
+    entry = _by_name(entries, "IMG_8993.MP4")
+
+    assert (entry.lat, entry.lon) == (48.8584, 2.2945)
+
+
+@pytest.mark.skipif(not HAVE_CV2 or shutil.which("ffmpeg") is None, reason="needs opencv and ffmpeg")
+def test_video_location_backfilled_for_cached_entry_without_full_reprocess(tmp_photo_dir, tmp_path):
+    """A video cached before location tags were read - its date already
+    probed (video_date_probed=True), no video_location_probed key at all -
+    gets just its tags re-probed, once, not a full reprocess."""
+    _write_quicktime_dated_video(
+        tmp_photo_dir / "IMG_8993.MP4", "2022-08-16T12:59:34+0200", "+36.1118-005.4991+144.647/"
+    )
+    cache_path = tmp_path / "cache.json"
+    build_index(tmp_photo_dir, cache_path, rebuild=True, thumb_cache_dir=tmp_path / "thumbs")
+
+    old_cache = json.loads(cache_path.read_text())
+    for entry in old_cache:
+        if entry["is_video"]:
+            entry["lat"] = entry["lon"] = None
+            del entry["video_location_probed"]
+    cache_path.write_text(json.dumps(old_cache))
+
+    with patch.object(indexer, "_file_content_hash", wraps=indexer._file_content_hash) as spy:
+        entries = build_index(tmp_photo_dir, cache_path, rebuild=False, thumb_cache_dir=tmp_path / "thumbs")
+        assert spy.call_count == 0
+    entry = _by_name(entries, "IMG_8993.MP4")
+    assert (entry.lat, entry.lon) == pytest.approx((36.1118, -5.4991))
+    assert entry.date_is_guess is False
+
+    with patch.object(indexer, "_quicktime_tags") as probe:
+        build_index(tmp_photo_dir, cache_path, rebuild=False, thumb_cache_dir=tmp_path / "thumbs")
+        probe.assert_not_called()
+
+
+@pytest.mark.skipif(not HAVE_CV2 or shutil.which("ffmpeg") is None, reason="needs opencv and ffmpeg")
+def test_video_with_no_location_tag_is_not_reprobed_every_launch(tmp_photo_dir, tmp_path):
+    _write_video(tmp_photo_dir / "plain.mp4")
+    cache_path = tmp_path / "cache.json"
+    build_index(tmp_photo_dir, cache_path, rebuild=True, thumb_cache_dir=tmp_path / "thumbs")
+
+    with patch.object(indexer, "_quicktime_tags") as probe:
+        build_index(tmp_photo_dir, cache_path, rebuild=False, thumb_cache_dir=tmp_path / "thumbs")
+        probe.assert_not_called()

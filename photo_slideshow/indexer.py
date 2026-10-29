@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import threading
@@ -53,7 +54,8 @@ class PhotoEntry:
     duration_seconds: float | None = None  # videos only, best-effort
     exif_orientation: int = 1  # raw EXIF tag (1-8, 1 = normal); photos only
     content_hash: str | None = None  # sha256 of the file's bytes, for cross-root dedup (see dedupe_entries)
-    video_date_probed: bool = False  # videos only: ffprobe has been asked for a QuickTime creation date (see _quicktime_creation_ts)
+    video_date_probed: bool = False  # videos only: ffprobe has been asked for a QuickTime creation date (see _quicktime_tags)
+    video_location_probed: bool = False  # videos only: ditto for an ISO 6709 location tag (see _quicktime_tags)
 
     @property
     def taken_dt(self) -> datetime | None:
@@ -245,29 +247,79 @@ def _video_duration(path: Path) -> float | None:
     return None
 
 
-def _quicktime_creation_ts(path: Path) -> tuple[float | None, bool]:
-    """Reads a video's `com.apple.quicktime.creationdate` container tag
+_ISO6709_RE = re.compile(r"^([+-])(\d+)(\.\d+)?([+-])(\d+)(\.\d+)?")
+# Container tags holding an ISO 6709 location, in priority order - iPhones
+# write the first, Android the other two.
+_VIDEO_LOCATION_TAGS = ("com.apple.quicktime.location.ISO6709", "location", "location-eng")
+
+
+def _iso6709_coordinate(sign: str, whole: str, frac: str | None, degree_digits: int) -> float | None:
+    """One ISO 6709 coordinate - whole-part length says which form it's in:
+    degrees, degrees+minutes, or degrees+minutes+seconds, the last
+    component carrying any decimal fraction."""
+    extra = len(whole) - degree_digits
+    if extra not in (0, 2, 4):
+        return None
+    last = float(whole[-2:] + (frac or "")) if extra else float(whole + (frac or ""))
+    if extra == 0:
+        value = last
+    elif extra == 2:
+        value = int(whole[:degree_digits]) + last / 60
+    else:
+        value = int(whole[:degree_digits]) + int(whole[degree_digits:degree_digits + 2]) / 60 + last / 3600
+    return -value if sign == "-" else value
+
+
+def _parse_iso6709(value: str) -> tuple[float, float] | None:
+    """Parses the leading latitude/longitude of an ISO 6709 string, e.g.
+    "+36.1118-005.4991+144.647/" (altitude and the trailing "/" are
+    ignored). None for anything unparseable, out of range, or 0,0 (same
+    "no real location" posture as _takeout_metadata)."""
+    m = _ISO6709_RE.match(value.strip())
+    if not m:
+        return None
+    lat = _iso6709_coordinate(m.group(1), m.group(2), m.group(3), 2)
+    lon = _iso6709_coordinate(m.group(4), m.group(5), m.group(6), 3)
+    if lat is None or lon is None or abs(lat) > 90 or abs(lon) > 180:
+        return None
+    if abs(lat) <= 1e-6 and abs(lon) <= 1e-6:
+        return None
+    return lat, lon
+
+
+def _quicktime_tags(path: Path) -> tuple[float | None, float | None, float | None, bool]:
+    """Reads a video's capture date and location from its container tags
+    via ffprobe (header only, no decoding): `com.apple.quicktime.creationdate`
     (written by iPhones, e.g. "2023-06-27T18:19:25+0100" - local capture
-    time with its UTC offset) via ffprobe. Returns (taken_ts, probed):
-    `probed` is False only when ffprobe isn't available at all, so the
-    caller knows to try again on a later run rather than recording that
-    this video has no such tag."""
+    time with its UTC offset) and an ISO 6709 location (see
+    _VIDEO_LOCATION_TAGS). Returns (taken_ts, lat, lon, probed): `probed` is
+    False only when ffprobe isn't available at all, so the caller knows to
+    try again on a later run rather than recording that this video has no
+    such tags."""
     if shutil.which("ffprobe") is None:
-        return None, False
+        return None, None, None, False
+    taken_ts = lat = lon = None
     try:
         result = subprocess.run(
-            [
-                "ffprobe", "-v", "quiet", "-print_format", "json",
-                "-show_entries", "format_tags=com.apple.quicktime.creationdate", str(path),
-            ],
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_entries", "format_tags", str(path)],
             capture_output=True, text=True, timeout=10,
         )
-        raw = json.loads(result.stdout).get("format", {}).get("tags", {}).get("com.apple.quicktime.creationdate")
-        if raw:
-            return datetime.fromisoformat(raw).timestamp(), True
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
-        pass
-    return None, True
+        tags = json.loads(result.stdout).get("format", {}).get("tags", {})
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None, None, None, True
+    raw_date = tags.get("com.apple.quicktime.creationdate")
+    if raw_date:
+        try:
+            taken_ts = datetime.fromisoformat(raw_date).timestamp()
+        except ValueError:
+            pass
+    for tag in _VIDEO_LOCATION_TAGS:
+        if tags.get(tag):
+            coords = _parse_iso6709(tags[tag])
+            if coords is not None:
+                lat, lon = coords
+                break
+    return taken_ts, lat, lon, True
 
 
 def _exif_metadata(path: Path) -> tuple[float | None, float | None, float | None]:
@@ -655,7 +707,7 @@ def build_index(
 
     entries: list[PhotoEntry] = []
     to_process: list[tuple[Path, os.stat_result]] = []
-    needs_video_date: list[PhotoEntry] = []
+    needs_video_tags: list[PhotoEntry] = []
     stat_workers = max_workers or min(32, (os.cpu_count() or 4) * 4)
     checked = 0
     with ThreadPoolExecutor(max_workers=stat_workers) as executor:
@@ -687,23 +739,29 @@ def build_index(
             ):
                 entry = PhotoEntry(**prior)
                 entries.append(entry)
-                if entry.is_video and entry.date_is_guess and not entry.video_date_probed:
-                    needs_video_date.append(entry)
+                if entry.is_video and (
+                    (entry.date_is_guess and not entry.video_date_probed)
+                    or (entry.lat is None and not entry.video_location_probed)
+                ):
+                    needs_video_tags.append(entry)
             else:
                 to_process.append((path, stat))
 
-    if needs_video_date:
-        # Videos cached before QuickTime creation dates were read (or while
-        # ffprobe was missing) still carry an mtime guess - probe just
-        # that one tag rather than fully reprocessing (re-hashing) them.
-        def probe_video_date(entry: PhotoEntry):
-            ts, probed = _quicktime_creation_ts(Path(entry.path))
-            entry.video_date_probed = probed
-            if ts is not None:
+    if needs_video_tags:
+        # Videos cached before QuickTime dates/locations were read (or while
+        # ffprobe was missing) may still carry an mtime guess and/or no
+        # location - probe just their container tags rather than fully
+        # reprocessing (re-hashing) them, filling only what's missing.
+        def probe_video_tags(entry: PhotoEntry):
+            ts, lat, lon, probed = _quicktime_tags(Path(entry.path))
+            entry.video_date_probed = entry.video_location_probed = probed
+            if ts is not None and entry.date_is_guess:
                 entry.taken_ts, entry.date_is_guess = ts, False
+            if lat is not None and entry.lat is None:
+                entry.lat, entry.lon = lat, lon
 
         with ThreadPoolExecutor(max_workers=stat_workers) as executor:
-            list(executor.map(probe_video_date, needs_video_date))
+            list(executor.map(probe_video_tags, needs_video_tags))
 
     json_title_index_cache: dict[Path, dict[str, Path]] = {}
 
@@ -724,9 +782,13 @@ def build_index(
             lat = lat if lat is not None else exif_lat
             lon = lon if lon is not None else exif_lon
 
-        video_date_probed = False
-        if is_video and taken_ts is None:
-            taken_ts, video_date_probed = _quicktime_creation_ts(path)
+        video_tags_probed = False
+        if is_video and (taken_ts is None or lat is None):
+            # A Takeout sidecar's values win, same as for photos above.
+            qt_ts, qt_lat, qt_lon, video_tags_probed = _quicktime_tags(path)
+            taken_ts = taken_ts or qt_ts
+            if lat is None:
+                lat, lon = qt_lat, qt_lon
 
         date_is_guess = taken_ts is None
         if date_is_guess:
@@ -749,7 +811,8 @@ def build_index(
             taken_ts=taken_ts, lat=lat, lon=lon, width=width, height=height,
             display_path=display_path, is_video=is_video, date_is_guess=date_is_guess,
             duration_seconds=duration_seconds, exif_orientation=orientation,
-            content_hash=content_hash, video_date_probed=video_date_probed,
+            content_hash=content_hash,
+            video_date_probed=video_tags_probed, video_location_probed=video_tags_probed,
         )
 
     if to_process:
