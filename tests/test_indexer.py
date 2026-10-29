@@ -659,6 +659,48 @@ def test_quicktime_tags_reads_iphone_date_and_location():
     assert probed is True
 
 
+# Verbatim (trimmed) from fedora: ffprobe gives up on this file after the
+# libopenh264 error, but ffmpeg -i still prints its metadata.
+_FFMPEG_I_STDERR = """[libopenh264 @ 0x5631b604a180] Unable to create decoder
+[mov,mp4,m4a,3gp,3g2,mj2 @ 0x5631b6049080] Failed to open codec in avformat_find_stream_info
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '/home2/steve/Pictures/2019/08/17/VID_20190817_185013.mp4':
+  Metadata:
+    major_brand     : mp42
+    compatible_brands: isommp42
+    creation_time   : 2019-08-17T17:50:13.000000Z
+    location        : +51.9290+001.2155/
+    location-eng    : +51.9290+001.2155/
+    com.apple.quicktime.creationdate: 2019-08-17T18:50:13+0100
+  Duration: 00:00:33.73, start: 0.000000, bitrate: 15753 kb/s
+  Stream #0:0[0x1](eng): Video: h264 (Constrained Baseline) (avc1 / 0x31637661), 1920x1080
+    Metadata:
+      location        : +00.0000+000.0000/
+At least one output file must be specified
+"""
+
+
+def test_parse_ffmpeg_format_metadata_reads_only_the_container_block():
+    tags = indexer._parse_ffmpeg_format_metadata(_FFMPEG_I_STDERR)
+    assert tags["location"] == "+51.9290+001.2155/"
+    assert tags["compatible_brands"] == "isommp42"
+    assert tags["com.apple.quicktime.creationdate"] == "2019-08-17T18:50:13+0100"
+    assert "handler_name" not in tags and len(tags) == 6
+
+
+def test_quicktime_tags_falls_back_to_ffmpeg_when_ffprobe_output_is_cut_short():
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "ffprobe":
+            return subprocess.CompletedProcess(cmd, 1, stdout="{\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=_FFMPEG_I_STDERR)
+
+    with patch.object(indexer.shutil, "which", return_value="/usr/bin/ffprobe"), \
+            patch.object(indexer.subprocess, "run", side_effect=fake_run):
+        taken_ts, lat, lon, probed = indexer._quicktime_tags(Path("/VID_20190817_185013.mp4"))
+    assert (lat, lon) == pytest.approx((51.9290, 1.2155))
+    assert taken_ts == datetime.fromisoformat("2019-08-17T17:50:13+00:00").timestamp()
+    assert probed is True
+
+
 def test_quicktime_tags_reads_android_location_tag():
     with patch.object(indexer.shutil, "which", return_value="/usr/bin/ffprobe"), \
             patch.object(indexer.subprocess, "run", return_value=_fake_ffprobe({"location": "+51.5074-000.1278/"})):

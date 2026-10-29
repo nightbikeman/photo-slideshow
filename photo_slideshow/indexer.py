@@ -249,8 +249,9 @@ def _video_duration(path: Path) -> float | None:
 
 # Bump whenever location-tag reading changes, so already-cached videos with
 # no location get re-probed once (see build_index) - e.g. 2 = accept
-# Android's non-zero-padded coordinates ("+51.4888-2.7597/").
-VIDEO_LOCATION_PROBE_VERSION = 2
+# Android's non-zero-padded coordinates ("+51.4888-2.7597/"), 3 = the
+# ffmpeg fallback in _video_format_tags.
+VIDEO_LOCATION_PROBE_VERSION = 3
 _ISO6709_RE = re.compile(r"^([+-])(\d+)(\.\d+)?([+-])(\d+)(\.\d+)?")
 # Container tags holding an ISO 6709 location, in priority order - iPhones
 # write the first, Android the other two.
@@ -293,26 +294,65 @@ def _parse_iso6709(value: str) -> tuple[float, float] | None:
     return lat, lon
 
 
-def _quicktime_tags(path: Path) -> tuple[float | None, float | None, float | None, bool]:
-    """Reads a video's capture date and location from its container tags
-    via ffprobe (header only, no decoding): `com.apple.quicktime.creationdate`
-    (written by iPhones, e.g. "2023-06-27T18:19:25+0100" - local capture
-    time with its UTC offset) and an ISO 6709 location (see
-    _VIDEO_LOCATION_TAGS). Returns (taken_ts, lat, lon, probed): `probed` is
-    False only when ffprobe isn't available at all, so the caller knows to
-    try again on a later run rather than recording that this video has no
-    such tags."""
-    if shutil.which("ffprobe") is None:
-        return None, None, None, False
-    taken_ts = lat = lon = None
+_FFMPEG_METADATA_LINE_RE = re.compile(r"^    (\S.*?)\s*: (.*)$")
+
+
+def _parse_ffmpeg_format_metadata(stderr: str) -> dict[str, str]:
+    """The container-level tags from `ffmpeg -i`'s input summary: the
+    first "  Metadata:" block, up to "  Duration:" - the per-stream blocks
+    after that are indented deeper and ignored."""
+    tags: dict[str, str] = {}
+    in_block = False
+    for line in stderr.splitlines():
+        if line == "  Metadata:":
+            in_block = True
+            continue
+        if in_block:
+            m = _FFMPEG_METADATA_LINE_RE.match(line)
+            if not m:
+                break
+            tags[m.group(1)] = m.group(2).strip()
+    return tags
+
+
+def _video_format_tags(path: Path) -> dict[str, str]:
+    """A video's container tags via ffprobe (header only, no decoding),
+    falling back to `ffmpeg -i` when ffprobe's output is cut short: on
+    fedora's ffmpeg-free, the libopenh264 decoder can't open some H.264
+    profiles, and ffprobe then gives up before printing anything useful
+    (observed on old Android and iPhone videos), whereas `ffmpeg -i`
+    still prints the input's metadata before erroring out."""
     try:
         result = subprocess.run(
             ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_entries", "format_tags", str(path)],
             capture_output=True, text=True, timeout=10,
         )
-        tags = json.loads(result.stdout).get("format", {}).get("tags", {})
+        return json.loads(result.stdout).get("format", {}).get("tags", {})
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-        return None, None, None, True
+        pass
+    if shutil.which("ffmpeg") is None:
+        return {}
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostdin", "-i", str(path)], capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    return _parse_ffmpeg_format_metadata(result.stderr)
+
+
+def _quicktime_tags(path: Path) -> tuple[float | None, float | None, float | None, bool]:
+    """Reads a video's capture date and location from its container tags
+    (see _video_format_tags): `com.apple.quicktime.creationdate` (written by
+    iPhones, e.g. "2023-06-27T18:19:25+0100" - local capture time with its
+    UTC offset) and an ISO 6709 location (see _VIDEO_LOCATION_TAGS).
+    Returns (taken_ts, lat, lon, probed): `probed` is False only when
+    ffprobe isn't available at all, so the caller knows to try again on a
+    later run rather than recording that this video has no such tags."""
+    if shutil.which("ffprobe") is None:
+        return None, None, None, False
+    taken_ts = lat = lon = None
+    tags = _video_format_tags(path)
     raw_date = tags.get("com.apple.quicktime.creationdate")
     if raw_date:
         try:
