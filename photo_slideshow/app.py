@@ -1,5 +1,6 @@
 """Fullscreen photo slideshow: shows photos in random (non-repeating-until-
-exhausted) order with a caption showing date + place name."""
+exhausted) order with a caption showing date + place name (or a location
+the user entered with 'e') and any user-entered description."""
 
 from __future__ import annotations
 
@@ -15,7 +16,10 @@ from PySide6.QtCore import (
     QEasingCurve, QEvent, QObject, QPropertyAnimation, QRectF, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPen, QPixmap, QTransform
-from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMessageBox, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QDialog, QDialogButtonBox, QFormLayout, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+    QScrollArea, QVBoxLayout, QWidget,
+)
 
 from .chromecast import CastSession, render_captioned_image
 from .chromecast import _HAVE_PYCHROMECAST as HAVE_PYCHROMECAST
@@ -39,6 +43,7 @@ from .remote_control import RemoteControlServer
 from .resize_client import ResizeClient, build_identity_relative_path_map
 
 PRELOAD_CACHE_SIZE = 4
+DETAILS_MAX_LENGTH = 2000  # the prefs service's own maxLength for location/description
 FILTER_PAGE_ROWS = 15  # rows shown per page in the 'f' picker; PgUp/PgDn and paging both step by this
 VIDEO_BURST_DEBOUNCE_MS = 250  # only actually touch the video player once the user has settled on an entry
 # for at least this long - rapid-fire navigation (e.g. holding an arrow key) must never call
@@ -55,6 +60,8 @@ HELP_TEXT = """Keyboard shortcuts
 Space / p  pause / resume
 r          rotate current photo 90° clockwise (remembered permanently)
 x          hide current photo - never shown again (remembered permanently)
+e          enter a location/description for the current photo (remembered permanently;
+           the location replaces the GPS place name in the caption)
 i          toggle photo info (EXIF/video metadata + scene/face/orientation detection + QR download code)
 f          filter photos by scene/object/face keyword and/or location
            (in the picker: Space checks/unchecks several, Enter applies them)
@@ -67,7 +74,7 @@ h          toggle this help
 Esc / q    quit (asks to confirm)
 
 While casting, a QR code near the top-left links to a mobile
-web remote with buttons for all of the above except help."""
+web remote with buttons for all of the above except e and help."""
 
 
 def _display_path(entry: PhotoEntry) -> str:
@@ -251,6 +258,8 @@ class SlideshowWindow(QWidget):
         rotation_by_path: dict[str, int] | None = None,
         hidden_paths: set[str] | None = None,
         oriented_paths: set[str] | None = None,
+        location_by_path: dict[str, str] | None = None,
+        description_by_path: dict[str, str] | None = None,
         photo_root: Path | None = None,
         active_hours: tuple[dt_time, dt_time] | None = None,
         download_enabled: bool = True,
@@ -319,6 +328,8 @@ class SlideshowWindow(QWidget):
         self.prefs_client = prefs_client
         self.hidden_paths: set[str] = set(hidden_paths or set())
         self.oriented_paths: set[str] = set(oriented_paths or set())
+        self.location_by_path: dict[str, str] = dict(location_by_path or {})
+        self.description_by_path: dict[str, str] = dict(description_by_path or {})
         self.orientation_min_confidence = orientation_min_confidence
 
         self.all_entries = entries
@@ -339,7 +350,7 @@ class SlideshowWindow(QWidget):
         self.geocoder = Geocoder(geocode_cache_path, user_agent)
         self.geocoder.resolved.connect(self._on_geocode_resolved)
         self.geocoder.resolved.connect(self._on_location_resolved)
-        self.has_locations = any(e.lat is not None and e.lon is not None for e in entries)
+        self.has_locations = bool(self.location_by_path) or any(e.lat is not None and e.lon is not None for e in entries)
 
         self.inference: InferenceService | None = None
         if inference_host:
@@ -754,8 +765,8 @@ class SlideshowWindow(QWidget):
         if self.cast_session is None or not self.casting:
             return
         date_str = _format_date(entry)
-        place = self.geocoder.lookup(entry.lat, entry.lon) if entry.lat is not None and entry.lon is not None else None
-        caption = "  ·  ".join(p for p in (place, date_str) if p)
+        parts = [self._place_for(entry), date_str, self.description_by_path.get(entry.path)]
+        caption = "  ·  ".join(p for p in parts if p)  # rendered onto the image as a single line
         rotation = self.rotation_by_path.get(entry.path, 0)
         try:
             image_bytes = render_captioned_image(entry, caption, rotation, resize_client=self.resize_client)
@@ -805,12 +816,11 @@ class SlideshowWindow(QWidget):
         resolved (from captions shown during normal browsing, persisted
         permanently across restarts), so this list grows organically over
         a long-running session instead of up front blocking on thousands
-        of rate-limited Nominatim lookups."""
+        of rate-limited Nominatim lookups. Manually-entered locations ('e')
+        are always included, replacing the geocoded name for that photo."""
         location_counts: dict[str, int] = {}
         for entry in self.all_entries:
-            if entry.lat is None or entry.lon is None:
-                continue
-            place = self.geocoder.cached_place(entry.lat, entry.lon)
+            place = self._place_for(entry, resolve=False)
             if place and place != "Unknown location":
                 location_counts[place] = location_counts.get(place, 0) + 1
 
@@ -936,8 +946,7 @@ class SlideshowWindow(QWidget):
                 # resolved (see _rebuild_filter_suggestions), so there's no
                 # network round-trip needed - no classify service involved.
                 self._filter_match_paths |= {
-                    e.path for e in self.all_entries
-                    if e.lat is not None and e.lon is not None and self.geocoder.cached_place(e.lat, e.lon) == s.label
+                    e.path for e in self.all_entries if self._place_for(e, resolve=False) == s.label
                 }
                 continue
             if s.kind == "recent":
@@ -1290,7 +1299,7 @@ class SlideshowWindow(QWidget):
 
     def _save_prefs(self, path: str, **fields):
         """Persists a change to one photo's preferences - `fields` is any
-        subset of rotation_degrees/hidden/oriented, matching
+        subset of rotation_degrees/hidden/oriented/location/description, matching
         prefs_client.PrefsClient.patch's partial-update contract. With a
         prefs service configured, only that one field set is sent (a
         cheap, fire-and-forget PATCH); otherwise falls back to rewriting
@@ -1300,7 +1309,10 @@ class SlideshowWindow(QWidget):
         if self.prefs_client is not None:
             self.prefs_client.patch(path, **fields)
         elif self.prefs_path is not None:
-            save_prefs(self.prefs_path, self.rotation_by_path, self.hidden_paths, self.oriented_paths)
+            save_prefs(
+                self.prefs_path, self.rotation_by_path, self.hidden_paths, self.oriented_paths,
+                self.location_by_path, self.description_by_path,
+            )
 
     def _maybe_guess_orientation(self, entry: PhotoEntry):
         """Kicks off a background orientation guess (see orientation.py) the
@@ -1366,6 +1378,11 @@ class SlideshowWindow(QWidget):
         self.hidden_paths.add(entry.path)
         self.rotation_by_path.pop(entry.path, None)
         self.oriented_paths.discard(entry.path)
+        # Only forgotten for this run (so they drop out of the filter
+        # picker) - deliberately not cleared on the prefs service, so
+        # un-hiding a photo there brings its location/description back too.
+        self.location_by_path.pop(entry.path, None)
+        self.description_by_path.pop(entry.path, None)
         self._save_prefs(entry.path, hidden=True, rotation_degrees=None, oriented=False)
         # Whatever was ahead of `entry` in forward (redo) history shifts down
         # into its slot once `entry` is removed below - remembered here so we
@@ -1388,6 +1405,73 @@ class SlideshowWindow(QWidget):
         else:
             self.next_photo()
 
+    def edit_details(self):
+        """'e': lets the user type a location and/or description for the
+        current photo - the location replaces the GPS place name wherever
+        the caption is shown (here, when casting, in the web viewer, and in
+        the 'f' picker), the description is shown beneath it. Saved to the
+        prefs service (or the local photo-prefs.json) like 'r'/'x'; blanking
+        a field clears it."""
+        entry = getattr(self, "current_entry", None)
+        if entry is None or self.filter_picker_visible:
+            return
+        self.timer.stop()
+        result = self._ask_details(entry)
+        if result is not None:
+            self._set_details(entry, *result)
+        self._update_timer_state()
+        self.setFocus()  # the modal dialog just had it - see _confirm_quit
+
+    def _ask_details(self, entry: PhotoEntry) -> tuple[str, str] | None:
+        """The modal entry dialog - split out of edit_details so tests can
+        stub it. Returns (location, description), or None if cancelled."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Photo details")
+        dialog.setMinimumWidth(600)
+        form = QFormLayout(dialog)
+        location_edit = QLineEdit(self.location_by_path.get(entry.path, ""))
+        location_edit.setMaxLength(DETAILS_MAX_LENGTH)
+        geocoded = self.geocoder.cached_place(entry.lat, entry.lon) if entry.lat is not None and entry.lon is not None else None
+        location_edit.setPlaceholderText(geocoded or "e.g. Grandma's garden, Leeds")
+        description_edit = QLineEdit(self.description_by_path.get(entry.path, ""))
+        description_edit.setMaxLength(DETAILS_MAX_LENGTH)
+        form.addRow("Location:", location_edit)
+        form.addRow("Description:", description_edit)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return location_edit.text(), description_edit.text()
+
+    def _set_details(self, entry: PhotoEntry, location: str, description: str):
+        fields = {}
+        for value, store, field in (
+            (location.strip(), self.location_by_path, "location"),
+            (description.strip(), self.description_by_path, "description"),
+        ):
+            if value == store.get(entry.path, ""):
+                continue
+            if value:
+                store[entry.path] = value
+            else:
+                store.pop(entry.path, None)
+            fields[field] = value or None  # None clears it on the service, same as hide_current's rotation_degrees
+        if not fields:
+            return
+        self._save_prefs(entry.path, **fields)
+        if "location" in fields:
+            self.has_locations = self.has_locations or bool(location.strip())
+            self._rebuild_filter_suggestions()
+        current = getattr(self, "current_entry", None)
+        if current is not None and current.path == entry.path:
+            self._update_caption(entry)
+            if self.exif_visible:
+                self._update_exif_panel()
+            if self.casting:
+                self._push_to_cast(entry)
+
     def _remove_entry(self, entry: PhotoEntry):
         """Strips `entry` out of every place it's tracked, so a hidden
         photo can't resurface via history, an active keyword filter, or a
@@ -1409,15 +1493,29 @@ class SlideshowWindow(QWidget):
                     active_filter=f"“{names}”", active_filter_count=self._active_filter_count
                 )
 
+    def _place_for(self, entry: PhotoEntry, resolve: bool = True) -> str | None:
+        """A manually-entered location ('e') wins over the GPS place name.
+        With `resolve`, a not-yet-geocoded place is queued for lookup (and
+        _on_geocode_resolved refreshes the caption later); without it, only
+        an already-cached name is returned - for bulk scans like the filter
+        picker, which must never trigger thousands of Nominatim requests."""
+        location = self.location_by_path.get(entry.path)
+        if location:
+            return location
+        if entry.lat is None or entry.lon is None:
+            return None
+        if resolve:
+            return self.geocoder.lookup(entry.lat, entry.lon)
+        return self.geocoder.cached_place(entry.lat, entry.lon)
+
     def _update_caption(self, entry: PhotoEntry):
         date_str = _format_date(entry)
-
-        place = None
-        if entry.lat is not None and entry.lon is not None:
-            place = self.geocoder.lookup(entry.lat, entry.lon)
-
-        parts = [p for p in (place, date_str) if p]
-        self.caption_label.setText("  ·  ".join(parts) if parts else "")
+        parts = [p for p in (self._place_for(entry), date_str) if p]
+        lines = ["  ·  ".join(parts)] if parts else []
+        description = self.description_by_path.get(entry.path)
+        if description:
+            lines.append(description)
+        self.caption_label.setText("\n".join(lines))
         self.caption_label.adjustSize()
         self._position_caption()
 
@@ -1442,11 +1540,14 @@ class SlideshowWindow(QWidget):
         ]
         if entry.lat is not None and entry.lon is not None:
             lines.append(f"GPS: {entry.lat:.6f}, {entry.lon:.6f}")
-            place = self.geocoder.lookup(entry.lat, entry.lon)
-            if place:
-                lines.append(f"Location: {place}")
         else:
             lines.append("GPS: none")
+        place = self._place_for(entry)
+        if place:
+            lines.append(f"Location: {place}" + (" (entered manually)" if entry.path in self.location_by_path else ""))
+        description = self.description_by_path.get(entry.path)
+        if description:
+            lines.append(f"Description: {description}")
         if entry.is_video:
             lines.append("Video: still frame shown, EXIF not applicable - see video metadata below")
 
@@ -1765,6 +1866,8 @@ class SlideshowWindow(QWidget):
             self.rotate_current()
         elif key == Qt.Key.Key_X:
             self.hide_current()
+        elif key == Qt.Key.Key_E:
+            self.edit_details()
         elif key == Qt.Key.Key_H:
             self.toggle_help()
         elif key == Qt.Key.Key_F:

@@ -28,13 +28,40 @@ def test_get_all_parses_response():
     with patch("photo_slideshow.prefs_client.requests.get", return_value=_fake_response(payload)) as mock_get:
         client = PrefsClient("192.168.1.109", 8098)
         try:
-            rotations, hidden, oriented = client.get_all()
+            rotations, hidden, oriented, _locations, _descriptions = client.get_all()
             assert rotations == {"a.jpg": 90, "b.jpg": 180}
             assert hidden == {"c.jpg"}
             assert oriented == {"a.jpg", "d.jpg"}
             assert mock_get.call_args.args[0] == "http://192.168.1.109:8098/prefs"
         finally:
             client.stop()
+
+
+def test_get_all_parses_locations_and_descriptions():
+    payload = {
+        "rotations": {}, "hidden": [], "oriented": [],
+        "locations": {"a.jpg": "Grandma's garden"}, "descriptions": {"a.jpg": "Tom's 5th birthday"},
+    }
+    with patch("photo_slideshow.prefs_client.requests.get", return_value=_fake_response(payload)):
+        client = PrefsClient("192.168.1.109", 8098)
+        try:
+            prefs = client.get_all()
+        finally:
+            client.stop()
+    assert prefs.locations == {"a.jpg": "Grandma's garden"}
+    assert prefs.descriptions == {"a.jpg": "Tom's 5th birthday"}
+
+
+def test_get_all_tolerates_an_older_service_without_locations():
+    payload = {"rotations": {"a.jpg": 90}, "hidden": [], "oriented": []}
+    with patch("photo_slideshow.prefs_client.requests.get", return_value=_fake_response(payload)):
+        client = PrefsClient("192.168.1.109", 8098)
+        try:
+            prefs = client.get_all()
+        finally:
+            client.stop()
+    assert prefs.locations == {}
+    assert prefs.descriptions == {}
 
 
 def test_get_all_raises_on_request_failure():
@@ -100,7 +127,7 @@ def test_load_remote_prefs_success_writes_cache(tmp_path):
     with patch("photo_slideshow.prefs_client.requests.get", return_value=_fake_response(payload)):
         client = PrefsClient("192.168.1.109", 8098)
         try:
-            rotations, hidden, oriented = load_remote_prefs(client, cache_path)
+            rotations, hidden, oriented, _locations, _descriptions = load_remote_prefs(client, cache_path)
         finally:
             client.stop()
 
@@ -121,7 +148,7 @@ def test_load_remote_prefs_falls_back_to_cache_on_failure(tmp_path):
     with patch("photo_slideshow.prefs_client.requests.get", side_effect=requests_module.ConnectionError("refused")):
         client = PrefsClient("192.168.1.109", 8098)
         try:
-            rotations, hidden, oriented = load_remote_prefs(client, cache_path)
+            rotations, hidden, oriented, _locations, _descriptions = load_remote_prefs(client, cache_path)
         finally:
             client.stop()
 
@@ -138,10 +165,36 @@ def test_load_remote_prefs_empty_defaults_when_unreachable_and_no_cache(tmp_path
     with patch("photo_slideshow.prefs_client.requests.get", side_effect=requests_module.ConnectionError("refused")):
         client = PrefsClient("192.168.1.109", 8098)
         try:
-            rotations, hidden, oriented = load_remote_prefs(client, cache_path)
+            rotations, hidden, oriented, _locations, _descriptions = load_remote_prefs(client, cache_path)
         finally:
             client.stop()
 
     assert rotations == {}
     assert hidden == set()
     assert oriented == set()
+
+
+def test_load_remote_prefs_caches_and_falls_back_to_locations_and_descriptions(tmp_path):
+    import requests as requests_module
+
+    cache_path = tmp_path / "photo-prefs.json"
+    payload = {
+        "rotations": {}, "hidden": [], "oriented": [],
+        "locations": {"a.jpg": "Leeds"}, "descriptions": {"a.jpg": "First day at school"},
+    }
+    with patch("photo_slideshow.prefs_client.requests.get", return_value=_fake_response(payload)):
+        client = PrefsClient("192.168.1.109", 8098)
+        try:
+            load_remote_prefs(client, cache_path)
+        finally:
+            client.stop()
+
+    with patch("photo_slideshow.prefs_client.requests.get", side_effect=requests_module.ConnectionError("refused")):
+        client = PrefsClient("192.168.1.109", 8098)
+        try:
+            prefs = load_remote_prefs(client, cache_path)
+        finally:
+            client.stop()
+
+    assert prefs.locations == {"a.jpg": "Leeds"}
+    assert prefs.descriptions == {"a.jpg": "First day at school"}

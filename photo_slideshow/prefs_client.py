@@ -1,5 +1,6 @@
 """HTTP client for the shared photo-prefs-service on the LAN (see README) -
-centralizes the per-photo rotation/hidden/orientation-checked state that
+centralizes the per-photo rotation/hidden/orientation-checked/location/
+description state that
 used to live in each client's own local photo-prefs.json (see prefs.py,
 still used here as the offline fallback cache - see load_remote_prefs).
 
@@ -23,7 +24,7 @@ from urllib.parse import quote
 
 import requests
 
-from .prefs import load_prefs, save_prefs
+from .prefs import Prefs, empty_prefs, load_prefs, parse_prefs, save_prefs
 
 REQUEST_TIMEOUT = 10.0
 INDEX_TIMEOUT = 30.0  # the bulk GET /prefs fetch - generous, matches resize_client.get_index()'s posture
@@ -37,21 +38,17 @@ class PrefsClient:
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
 
-    def get_all(self) -> tuple[dict[str, int], set[str], set[str]]:
+    def get_all(self) -> Prefs:
         """Synchronous bulk fetch of every non-default row - see
         load_remote_prefs below for the cache-fallback wrapper callers
         should actually use at startup."""
         resp = requests.get(f"{self._base_url}/prefs", timeout=INDEX_TIMEOUT)
         resp.raise_for_status()
-        data = resp.json()
-        rotations = {k: int(v) for k, v in (data.get("rotations") or {}).items()}
-        hidden = set(data.get("hidden") or [])
-        oriented = set(data.get("oriented") or [])
-        return rotations, hidden, oriented
+        return parse_prefs(resp.json())
 
     def patch(self, relative_path: str, **fields):
         """Fire-and-forget partial update (any subset of rotation_degrees/
-        hidden/oriented) - enqueues and returns immediately."""
+        hidden/oriented/location/description - None clears a field) - enqueues and returns immediately."""
         self._queue.put((relative_path, fields))
 
     def stop(self):
@@ -77,18 +74,18 @@ class PrefsClient:
                 print(f"warning: couldn't save preference for {relative_path!r}: {exc}", file=sys.stderr)
 
 
-def load_remote_prefs(client: PrefsClient, cache_path: Path) -> tuple[dict[str, int], set[str], set[str]]:
+def load_remote_prefs(client: PrefsClient, cache_path: Path) -> Prefs:
     """Fetches the current prefs from the service, caching to `cache_path`
     (in prefs.py's own on-disk shape) on success - same fallback posture as
     library.py's load_remote_entries: on failure, falls back to whatever
     was last cached there, if anything; empty defaults if not."""
     try:
-        rotations, hidden, oriented = client.get_all()
+        prefs = client.get_all()
     except Exception as exc:
         if cache_path.is_file():
             print(f"warning: couldn't reach the prefs service ({exc}) - using the last cached copy", file=sys.stderr)
             return load_prefs(cache_path)
         print(f"warning: couldn't reach the prefs service ({exc}) - starting with no saved preferences", file=sys.stderr)
-        return {}, set(), set()
-    save_prefs(cache_path, rotations, hidden, oriented)
-    return rotations, hidden, oriented
+        return empty_prefs()
+    save_prefs(cache_path, *prefs)
+    return prefs

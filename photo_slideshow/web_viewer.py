@@ -92,6 +92,7 @@ PAGE_HTML = """<!doctype html>
   #caption {
     padding: 14px calc(20px + env(safe-area-inset-right)) 14px calc(20px + env(safe-area-inset-left));
     background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 15px; min-height: 1.2em;
+    white-space: pre-line;  /* a description (see _build_caption) goes on its own line */
   }
   /* Touch-only control bar - a mouse/keyboard visitor never needs it (all
      of it duplicates keyboard shortcuts), so it starts hidden and only a
@@ -778,10 +779,13 @@ updateTimerState();
 """
 
 
-def _build_caption(entry: PhotoEntry, geocode_cache: dict[str, str]) -> str:
+def _build_caption(entry: PhotoEntry, server: "_Server") -> str:
     date_str = format_date(entry)
-    place = geocode_cache.get(cache_key(entry.lat, entry.lon)) if entry.lat is not None and entry.lon is not None else None
-    return "  ·  ".join(p for p in (place, date_str) if p)
+    caption = "  ·  ".join(p for p in (server.place_for(entry), date_str) if p)
+    description = server.description_by_path.get(entry.path)
+    if description:
+        caption = f"{caption}\n{description}" if caption else description
+    return caption
 
 
 def _get_metadata_dump(entry: PhotoEntry, resize_client: "ResizeClient | None") -> list[tuple[str, str]]:
@@ -800,9 +804,7 @@ def _get_metadata_dump(entry: PhotoEntry, resize_client: "ResizeClient | None") 
     return read_video_metadata_dump(entry.path) if entry.is_video else read_exif_dump(entry.path)
 
 
-def _build_info_lines(
-    entry: PhotoEntry, geocode_cache: dict[str, str], resize_client: "ResizeClient | None" = None
-) -> list[str]:
+def _build_info_lines(entry: PhotoEntry, server: "_Server") -> list[str]:
     """Trimmed version of the kiosk app's EXIF overlay: same file/GPS/EXIF
     details, minus the inference (scene/object/face) lines, since this
     standalone process has no inference service configured."""
@@ -814,17 +816,21 @@ def _build_info_lines(
     ]
     if entry.lat is not None and entry.lon is not None:
         lines.append(f"GPS: {entry.lat:.6f}, {entry.lon:.6f}")
-        place = geocode_cache.get(cache_key(entry.lat, entry.lon))
-        if place:
-            lines.append(f"Location: {place}")
     else:
         lines.append("GPS: none")
+    location = server.location_by_path.get(entry.path)
+    place = location or server.place_for(entry)
+    if place:
+        lines.append(f"Location: {place}" + (" (entered manually)" if location else ""))
+    description = server.description_by_path.get(entry.path)
+    if description:
+        lines.append(f"Description: {description}")
     if entry.is_video:
         lines.append("Video: still frame shown, EXIF not applicable - see video metadata below")
 
     lines.append("")
     lines.append("Video metadata:" if entry.is_video else "EXIF tags:")
-    exif_rows = _get_metadata_dump(entry, resize_client)
+    exif_rows = _get_metadata_dump(entry, server.resize_client)
     if exif_rows:
         lines.extend(f"  {name}: {value}" for name, value in sorted(exif_rows))
     else:
@@ -836,22 +842,18 @@ def _location_suggestions(server: "_Server") -> list[dict]:
     """Location filter options - unlike the kiosk app's live-resolving
     Geocoder, this process's geocode_cache is a fixed snapshot loaded once
     at startup, so (unlike the kiosk's organically-growing list) this is
-    just whatever was already resolved by the time the process started."""
+    just whatever was already resolved by the time the process started
+    (plus any location entered manually via the kiosk's 'e' key)."""
     counts: dict[str, int] = {}
     for entry in server.entries:
-        if entry.lat is None or entry.lon is None:
-            continue
-        place = server.geocode_cache.get(cache_key(entry.lat, entry.lon))
+        place = server.place_for(entry)
         if place:
             counts[place] = counts.get(place, 0) + 1
     return [{"label": name, "kind": "location", "count": count, "display": name} for name, count in counts.items()]
 
 
 def _location_matches(server: "_Server", label: str) -> set[str]:
-    return {
-        e.path for e in server.entries
-        if e.lat is not None and e.lon is not None and server.geocode_cache.get(cache_key(e.lat, e.lon)) == label
-    }
+    return {e.path for e in server.entries if server.place_for(e) == label}
 
 
 def _relative_paths_to_entry_paths(server: "_Server", relative_paths) -> set[str]:
@@ -926,6 +928,8 @@ class _Server(ThreadingHTTPServer):
         resize_port: int = 8424,
         rotation_by_path: dict[str, int] | None = None,
         prefs_client: PrefsClient | None = None,
+        location_by_path: dict[str, str] | None = None,
+        description_by_path: dict[str, str] | None = None,
     ):
         super().__init__(address, handler_cls)
         self.entries = entries
@@ -942,6 +946,10 @@ class _Server(ThreadingHTTPServer):
         # app). Seeded once at startup (see web_main.py) from either the
         # prefs service or the local cache file it falls back to.
         self.rotation_by_path: dict[str, int] = dict(rotation_by_path or {})
+        # Read-only here - set from the kiosk app's 'e' key, and only picked
+        # up by this process on its next restart, same as `hidden`.
+        self.location_by_path: dict[str, str] = dict(location_by_path or {})
+        self.description_by_path: dict[str, str] = dict(description_by_path or {})
         self.prefs_client = prefs_client
         self.sessions: dict[str, _Session] = {}
         self.lock = threading.Lock()
@@ -954,6 +962,15 @@ class _Server(ThreadingHTTPServer):
             else build_identity_relative_path_map(entries)
         )
         self.resize_client = ResizeClient(resize_host, resize_port, relative_path_by_path) if resize_host else None
+
+    def place_for(self, entry: PhotoEntry) -> str | None:
+        """A manually-entered location wins over the geocoded place name."""
+        location = self.location_by_path.get(entry.path)
+        if location:
+            return location
+        if entry.lat is None or entry.lon is None:
+            return None
+        return self.geocode_cache.get(cache_key(entry.lat, entry.lon))
 
     def render_photo(self, entry: PhotoEntry, rotation: int) -> bytes:
         """Renders (or returns the already-cached bytes for) `entry` at
@@ -1097,7 +1114,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.server.preload(session.playlist.peek_next())
         return {
             "id": self.server.entry_id_by_path[entry.path],
-            "caption": _build_caption(entry, self.server.geocode_cache),
+            "caption": _build_caption(entry, self.server),
             "is_video": entry.is_video,
             "rotation": self.server.rotation_by_path.get(entry.path, 0),
             "active_filter": _active_filter_state(session),
@@ -1132,7 +1149,7 @@ class _Handler(BaseHTTPRequestHandler):
         if entry is None:
             self.send_error(409)
             return
-        lines = _build_info_lines(entry, self.server.geocode_cache, self.server.resize_client)
+        lines = _build_info_lines(entry, self.server)
         self._write_json({"lines": lines}, session_id)
 
     def _handle_photo(self, id_str: str):
@@ -1339,6 +1356,8 @@ class WebViewerServer:
         resize_port: int = 8424,
         rotation_by_path: dict[str, int] | None = None,
         prefs_client: PrefsClient | None = None,
+        location_by_path: dict[str, str] | None = None,
+        description_by_path: dict[str, str] | None = None,
         host: str = "0.0.0.0",
     ):
         self._httpd = _Server(
@@ -1355,6 +1374,8 @@ class WebViewerServer:
             resize_port,
             rotation_by_path,
             prefs_client,
+            location_by_path,
+            description_by_path,
         )
         self.port = self._httpd.server_port  # actual bound port, may differ from `port` if 0 (OS-assigned)
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)

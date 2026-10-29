@@ -372,6 +372,33 @@ def test_caption_uses_geocode_cache(tmp_path):
         srv.stop()
 
 
+def test_caption_and_info_prefer_entered_location_and_show_description(tmp_path):
+    photo = tmp_path / "photo.jpg"
+    Image.new("RGB", (80, 60)).save(photo)
+    entry = PhotoEntry(
+        path=str(photo), mtime=0, size=0, taken_ts=1700000000, lat=48.85, lon=2.35, width=80, height=60,
+    )
+    geocode_cache = {cache_key(48.85, 2.35): "Paris, France"}
+
+    srv = WebViewerServer(
+        entries=[entry], geocode_cache=geocode_cache, port=0, interval_ms=1000, fade_ms=0,
+        location_by_path={entry.path: "Eiffel Tower"}, description_by_path={entry.path: "Honeymoon"},
+    )
+    srv.start()
+    try:
+        opener, _ = _opener_with_cookies()
+        opener.open(f"http://127.0.0.1:{srv.port}/", timeout=5)
+        state = json.loads(opener.open(f"http://127.0.0.1:{srv.port}/api/next", timeout=5).read())
+        assert state["caption"].startswith("Eiffel Tower  ·  ")
+        assert state["caption"].endswith("\nHoneymoon")
+        assert "Paris" not in state["caption"]
+        lines = json.loads(opener.open(f"http://127.0.0.1:{srv.port}/api/info", timeout=5).read())["lines"]
+        assert "Location: Eiffel Tower (entered manually)" in lines
+        assert "Description: Honeymoon" in lines
+    finally:
+        srv.stop()
+
+
 # -- face highlighting ('v') ---------------------------------------------
 
 

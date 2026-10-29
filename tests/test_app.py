@@ -1482,6 +1482,75 @@ def test_orientation_resolved_patches_prefs_client_with_just_oriented_when_not_a
     window.prefs_client.patch.assert_called_once_with(entry.path, oriented=True)
 
 
+# -- location/description ('e') ---------------------------------------------
+
+def test_caption_prefers_entered_location_and_shows_description(qapp, tmp_path):
+    entries = _entries_with_locations(tmp_path, [(48.8584, 2.2945)])
+    with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response("Paris", "France")):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            location_by_path={entries[0].path: "Eiffel Tower"},
+            description_by_path={entries[0].path: "Honeymoon"},
+            download_enabled=False, remote_control_enabled=False,
+        )
+        try:
+            text = win.caption_label.text()
+            assert text.startswith("Eiffel Tower  ·  ")
+            assert text.endswith("\nHoneymoon")
+            assert "Paris" not in text
+            assert [s.label for s in win._filter_suggestions if s.kind == "location"] == ["Eiffel Tower"]
+        finally:
+            win.close()
+
+
+def test_e_key_saves_location_and_description_to_prefs_client(window):
+    window.prefs_client = MagicMock()
+    entry = window.current_entry
+
+    with patch.object(window, "_ask_details", return_value=("  Leeds ", "Tom's birthday")):
+        _press(window, Qt.Key.Key_E)
+
+    window.prefs_client.patch.assert_called_once_with(entry.path, location="Leeds", description="Tom's birthday")
+    assert window.location_by_path[entry.path] == "Leeds"
+    assert window.caption_label.text().startswith("Leeds")
+    assert window.caption_label.text().endswith("\nTom's birthday")
+    assert any(s.label == "Leeds" and s.kind == "location" for s in window._filter_suggestions)
+
+
+def test_e_key_blanking_a_field_clears_it_and_leaves_unchanged_fields_alone(window):
+    window.prefs_client = MagicMock()
+    entry = window.current_entry
+    window.location_by_path[entry.path] = "Leeds"
+    window.description_by_path[entry.path] = "Tom's birthday"
+
+    with patch.object(window, "_ask_details", return_value=("", "Tom's birthday")):
+        _press(window, Qt.Key.Key_E)
+
+    window.prefs_client.patch.assert_called_once_with(entry.path, location=None)
+    assert entry.path not in window.location_by_path
+
+
+def test_e_key_cancel_saves_nothing(window):
+    window.prefs_client = MagicMock()
+    with patch.object(window, "_ask_details", return_value=None):
+        _press(window, Qt.Key.Key_E)
+    window.prefs_client.patch.assert_not_called()
+
+
+def test_e_key_persists_to_local_file_without_prefs_client(window, tmp_path):
+    window.prefs_path = tmp_path / "photo-prefs.json"
+    entry = window.current_entry
+
+    with patch.object(window, "_ask_details", return_value=("Leeds", "Tom's birthday")):
+        _press(window, Qt.Key.Key_E)
+
+    prefs = load_prefs(window.prefs_path)
+    assert prefs.locations == {entry.path: "Leeds"}
+    assert prefs.descriptions == {entry.path: "Tom's birthday"}
+
+
 def test_close_stops_prefs_client(qapp, tmp_path):
     mock_prefs_client = MagicMock()
     with patch("photo_slideshow.geocode.requests.get", return_value=_fake_response()):
@@ -1574,7 +1643,7 @@ def test_x_key_persists_hidden_photo_to_disk(qapp, tmp_path):
         finally:
             win.close()
 
-    _, hidden_paths, _ = load_prefs(prefs_path)
+    hidden_paths = load_prefs(prefs_path).hidden
     assert hidden_paths == {hidden.path}
 
 
@@ -1603,7 +1672,7 @@ def test_previously_hidden_photos_are_reloaded_as_hidden(qapp, tmp_path):
         finally:
             win.close()
 
-    _, hidden_paths, _ = load_prefs(prefs_path)
+    hidden_paths = load_prefs(prefs_path).hidden
     assert previously_hidden in hidden_paths
     assert len(hidden_paths) == 2
 
@@ -1817,7 +1886,8 @@ def test_orientation_guess_persists_to_disk(qapp, tmp_path):
         finally:
             win.close()
 
-    rotations, _, oriented_paths = load_prefs(prefs_path)
+    prefs = load_prefs(prefs_path)
+    rotations, oriented_paths = prefs.rotations, prefs.oriented
     assert rotations[entry.path] == 180
     assert entry.path in oriented_paths
 

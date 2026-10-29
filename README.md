@@ -111,7 +111,7 @@ routine settings change.
 | `--inference-classify-port` | `8095` | Port of the category/keyword-filter service's endpoints (see below) on `--inference-host`, used by the `f` filter picker |
 | `--inference-orientation-port` | `8096` | Port of the orientation-guessing service's `/classify-orientation` endpoint (see below) on `--inference-host` - used automatically, no key press needed |
 | `--orientation-min-confidence` | `0.6` | Minimum confidence (0-1) the orientation-guessing service must report before its guess is actually applied to a photo |
-| `--prefs-host` | none (local file only) | Host/IP of a LAN box running the photo-prefs service (see below) - centralizes the `r`/`x` keys' per-photo state across every client instead of keeping it to this machine's own `photo-prefs.json` |
+| `--prefs-host` | none (local file only) | Host/IP of a LAN box running the photo-prefs service (see below) - centralizes the `r`/`x`/`e` keys' per-photo state across every client instead of keeping it to this machine's own `photo-prefs.json` |
 | `--prefs-port` | `8098` | Port of the photo-prefs service on `--prefs-host` |
 | `--resize-host` | none (renders locally) | Host/IP of a LAN box running the standalone resize service (see below) to offload photo decode/resize/JPEG-encode work to - speeds up the on-screen slideshow itself as well as casting (`c`) - handy when this machine's own disk access to the library is slow (e.g. NFS) or its CPU is weak |
 | `--resize-port` | `8424` | Port of the resize service on `--resize-host` |
@@ -163,6 +163,12 @@ routine settings change.
   on every future run, remembered the same way as rotation (no undo from
   within the app - edit or delete `photo-prefs.json` to bring one back, or
   the row on `--prefs-host` if that's configured)
+- `e` — enter a location and/or description for the current photo (a small
+  form pops up; Enter saves, Esc cancels, blanking a field clears it).
+  The location replaces the GPS place name in the caption (and in the `i`
+  overlay, the cast image, the `f` picker's location list and the web
+  viewer), so it also works for photos with no GPS at all; the description
+  appears on a second caption line. Remembered the same way as rotation
 - `w` — show/hide a QR code (bottom-right) linking to the independent web
   viewer — a separate, standalone service, not this same photo; see below
 - `n` — filter down to the `--recent-count` most-recently-taken photos (by
@@ -528,7 +534,7 @@ written to `photo-prefs.json` or acted on.
 
 ### About the shared preferences service
 
-By default, everything above (`r`/`x`, and the automatic orientation guess)
+By default, everything above (`r`/`x`/`e`, and the automatic orientation guess)
 is written to `photo-prefs.json` under `--cache-dir`, local to this one
 machine. With `--prefs-host` set (a LAN box running the companion
 photo-prefs service - not part of this repo, see its own project), the same
@@ -538,7 +544,9 @@ work the same way there - see `web_main.py --help`), and any other kiosk
 pointed at the same service. Rotate a photo from the web viewer and it
 shows up already rotated on the kiosk (and vice versa); hide one from the
 kiosk and it's gone from the web viewer's shuffle too, next time it
-restarts.
+restarts. Locations/descriptions entered with `e` on a kiosk show up in
+the web viewer's captions the same way, after a restart (the web viewer
+displays them but has no way to edit them).
 
 The local `photo-prefs.json` file isn't abandoned in this mode - it becomes
 an offline fallback cache instead: the full current state is fetched from
