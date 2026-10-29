@@ -325,7 +325,7 @@ def _video_format_tags(path: Path) -> dict[str, str]:
     try:
         result = subprocess.run(
             ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_entries", "format_tags", str(path)],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, errors="replace", timeout=10,
         )
         return json.loads(result.stdout).get("format", {}).get("tags", {})
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
@@ -334,7 +334,9 @@ def _video_format_tags(path: Path) -> dict[str, str]:
         return {}
     try:
         result = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-nostdin", "-i", str(path)], capture_output=True, text=True, timeout=10,
+            # errors="replace": tag values aren't always valid UTF-8 (seen on fedora's library)
+            ["ffmpeg", "-hide_banner", "-nostdin", "-i", str(path)],
+            capture_output=True, text=True, errors="replace", timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
         return {}
@@ -804,7 +806,12 @@ def build_index(
         # location - probe just their container tags rather than fully
         # reprocessing (re-hashing) them, filling only what's missing.
         def probe_video_tags(entry: PhotoEntry):
-            ts, lat, lon, probed = _quicktime_tags(Path(entry.path))
+            # One bad file must never fail the whole index build (unlike
+            # extract() below, nothing catches per-entry errors here).
+            try:
+                ts, lat, lon, probed = _quicktime_tags(Path(entry.path))
+            except Exception:
+                return
             entry.video_date_probed = probed
             if probed:
                 entry.video_location_probe_version = VIDEO_LOCATION_PROBE_VERSION

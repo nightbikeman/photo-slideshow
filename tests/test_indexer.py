@@ -701,6 +701,38 @@ def test_quicktime_tags_falls_back_to_ffmpeg_when_ffprobe_output_is_cut_short():
     assert probed is True
 
 
+def test_quicktime_tags_tolerates_non_utf8_ffmpeg_output():
+    """Real subprocess, so the decoding path is the real one - a fake
+    ffmpeg emitting a non-UTF-8 byte (0xc1, as seen on fedora) in a tag."""
+    stderr = _FFMPEG_I_STDERR.replace("mp42", "mp\udcc1").encode("utf-8", "surrogateescape")
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "ffprobe":
+            return subprocess.CompletedProcess(cmd, 1, stdout="{\n", stderr="")
+        return real_run(["python3", "-c", f"import sys; sys.stderr.buffer.write({stderr!r})"], **kwargs)
+
+    with patch.object(indexer.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+            patch.object(indexer.subprocess, "run", side_effect=fake_run):
+        _, lat, lon, _ = indexer._quicktime_tags(Path("/bad-bytes.mp4"))
+    assert (lat, lon) == pytest.approx((51.9290, 1.2155))
+
+
+@pytest.mark.skipif(not HAVE_CV2 or shutil.which("ffmpeg") is None, reason="needs opencv and ffmpeg")
+def test_cached_video_probe_error_does_not_fail_the_index(tmp_photo_dir, tmp_path):
+    _write_video(tmp_photo_dir / "clip.mp4")
+    cache_path = tmp_path / "cache.json"
+    build_index(tmp_photo_dir, cache_path, rebuild=True, thumb_cache_dir=tmp_path / "thumbs")
+    old_cache = json.loads(cache_path.read_text())
+    for entry in old_cache:
+        entry["video_location_probe_version"] = 0
+    cache_path.write_text(json.dumps(old_cache))
+
+    with patch.object(indexer, "_quicktime_tags", side_effect=UnicodeDecodeError("utf-8", b"\xc1", 0, 1, "bad")):
+        entries = build_index(tmp_photo_dir, cache_path, rebuild=False, thumb_cache_dir=tmp_path / "thumbs")
+    assert _by_name(entries, "clip.mp4").video_location_probe_version == 0  # left to retry next time
+
+
 def test_quicktime_tags_reads_android_location_tag():
     with patch.object(indexer.shutil, "which", return_value="/usr/bin/ffprobe"), \
             patch.object(indexer.subprocess, "run", return_value=_fake_ffprobe({"location": "+51.5074-000.1278/"})):
