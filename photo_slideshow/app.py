@@ -1428,6 +1428,19 @@ class SlideshowWindow(QWidget):
         dialog = QDialog(self)
         dialog.setWindowTitle("Photo details")
         dialog.setMinimumWidth(600)
+        # Explicit colors throughout: as a child of this window, the dialog
+        # inherits its "background-color: black" stylesheet but not a
+        # matching text color, leaving Qt's default black-on-black.
+        dialog.setStyleSheet(
+            "QDialog { background-color: #222; }"
+            "QLabel { color: white; background: transparent; font-size: 16px; }"
+            "QLineEdit { color: white; background-color: #3a3a3a; border: 1px solid #777; "
+            "border-radius: 4px; padding: 6px; font-size: 16px; }"
+            "QLineEdit:focus { border-color: #4a9eff; }"
+            "QPushButton { color: white; background-color: #3a3a3a; border: 1px solid #777; "
+            "border-radius: 4px; padding: 6px 18px; font-size: 15px; }"
+            "QPushButton:default { border-color: #4a9eff; }"
+        )
         form = QFormLayout(dialog)
         location_edit = QLineEdit(self.location_by_path.get(entry.path, ""))
         location_edit.setMaxLength(DETAILS_MAX_LENGTH)
