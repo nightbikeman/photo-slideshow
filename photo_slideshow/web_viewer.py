@@ -8,7 +8,7 @@ same posture as the other embedded servers.
 
 Supports a subset of the kiosk's keyboard shortcuts (left/right navigate,
 space/p pause, r rotate, i photo info, h help, v face highlighting, f
-category/place filter) - not the ones that need a kiosk-only subsystem
+category/place filter, l hill/protected-area filter) - not the ones that need a kiosk-only subsystem
 this standalone process doesn't have any equivalent for (casting and the
 "scan this to open the web viewer" QR don't mean anything from inside the
 web viewer itself). Face highlighting and the category filter reuse the
@@ -44,7 +44,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .classify import ClassifyService
 from .geocode import cache_key
@@ -58,6 +58,7 @@ from .indexer import (
     read_video_metadata_dump,
 )
 from .inference import InferenceService
+from .places import PlacesService, describe_place, format_place, place_labels
 from .prefs import format_partial_date
 from .prefs_client import PrefsClient
 from .resize_client import ResizeClient, build_identity_relative_path_map
@@ -194,6 +195,7 @@ PAGE_HTML = """<!doctype html>
       <button class="cbBtn" id="cbInfo" aria-label="Info">ℹ️</button>
       <button class="cbBtn" id="cbFaces" aria-label="Faces">🙂</button>
       <button class="cbBtn" id="cbFilter" aria-label="Filter">🔎</button>
+      <button class="cbBtn" id="cbPlaces" aria-label="Filter by hill or area">🏔️</button>
       <button class="cbBtn" id="cbHelp" aria-label="Help">❓</button>
     </div>
   </div>
@@ -216,20 +218,21 @@ PAGE_HTML = """<!doctype html>
     <li><kbd>I</kbd> - photo info</li>
     <li><kbd>V</kbd> - highlight faces</li>
     <li><kbd>F</kbd> - filter by category/place</li>
+    <li><kbd>L</kbd> - filter by hill / national park or other protected area</li>
     <li><kbd>H</kbd> - this help</li>
   </ul>
   <h2>Touch gestures</h2>
   <ul>
     <li>Swipe left / right - next / previous photo</li>
     <li>Tap the photo - show / hide the control bar</li>
-    <li>Control bar - pause, rotate, info, faces, filter</li>
+    <li>Control bar - pause, rotate, info, faces, filter, hills/areas</li>
   </ul>
 </div>
 <div id="filterPanel">
   <button class="panelClose" data-close="filter" aria-label="Close">×</button>
-  <h2>Filter by category or place</h2>
+  <h2 id="filterHeading">Filter by category or place</h2>
   <div id="filterList"></div>
-  <div id="filterHint">&uarr;/&darr; move &middot; Space toggle &middot; Enter apply &middot; F close</div>
+  <div id="filterHint">&uarr;/&darr; move &middot; Space toggle &middot; Enter apply &middot; F/L close</div>
 </div>
 <script>
 const INTERVAL_MS = __INTERVAL_MS__;
@@ -242,6 +245,7 @@ let helpVisible = false;
 let facesVisible = false;
 let facePollTimer = null;
 let filterPanelVisible = false;
+let filterScope = "all"; // "all" for F, "places" for L - which list the shared panel shows
 let filterOptions = [];
 let filterCursor = 0;
 let filterSelected = new Set();
@@ -455,7 +459,7 @@ function updateFilterBadge(activeFilter) {
     badge.classList.remove("visible");
     return;
   }
-  badge.textContent = `Filtered: ${activeFilter.names} · ${activeFilter.count} photos (f to change)`;
+  badge.textContent = `Filtered: ${activeFilter.names} · ${activeFilter.count} photos (f/l to change)`;
   badge.classList.add("visible");
 }
 
@@ -499,7 +503,7 @@ function toggleFilterCheck(cursor) {
 }
 
 function loadFilterCategories() {
-  fetch("/api/filter/categories", { credentials: "same-origin" })
+  fetch(`/api/filter/categories?scope=${filterScope}`, { credentials: "same-origin" })
     .then((res) => res.json())
     .then((data) => {
       if (!filterPanelVisible) return; // closed while this was in flight
@@ -515,15 +519,24 @@ function loadFilterCategories() {
       filterOptions = data.suggestions;
       filterCursor = Math.min(filterCursor, filterOptions.length);
       renderFilterPanel();
+      if (data.message) {
+        const note = document.createElement("div");
+        note.style.opacity = "0.6";
+        note.textContent = data.message;
+        document.getElementById("filterList").appendChild(note);
+      }
     })
     .catch(() => {});
 }
 
-function toggleFilterPanel() {
+function toggleFilterPanel(scope) {
   if (filterPanelVisible) {
     closeFilterPanel();
     return;
   }
+  filterScope = scope;
+  document.getElementById("filterHeading").textContent =
+    scope === "places" ? "Filter by hill or area" : "Filter by category or place";
   filterPanelVisible = true;
   filterCursor = 0;
   document.getElementById("filterList").textContent = "Loading…";
@@ -693,7 +706,8 @@ document.getElementById("cbRotate").addEventListener("click", () => {
 });
 document.getElementById("cbInfo").addEventListener("click", toggleInfo);
 document.getElementById("cbFaces").addEventListener("click", toggleFaces);
-document.getElementById("cbFilter").addEventListener("click", toggleFilterPanel);
+document.getElementById("cbFilter").addEventListener("click", () => toggleFilterPanel("all"));
+document.getElementById("cbPlaces").addEventListener("click", () => toggleFilterPanel("places"));
 document.getElementById("cbHelp").addEventListener("click", toggleHelp);
 
 document.querySelectorAll(".panelClose").forEach((btn) => {
@@ -723,6 +737,8 @@ document.addEventListener("keydown", (e) => {
         break;
       case "f":
       case "F":
+      case "l":
+      case "L":
         closeFilterPanel();
         break;
       default:
@@ -760,7 +776,11 @@ document.addEventListener("keydown", (e) => {
       break;
     case "f":
     case "F":
-      toggleFilterPanel();
+      toggleFilterPanel("all");
+      break;
+    case "l":
+    case "L":
+      toggleFilterPanel("places");
       break;
     case "h":
     case "H":
@@ -781,7 +801,7 @@ updateTimerState();
 
 
 def _build_caption(entry: PhotoEntry, server: "_Server") -> str:
-    caption = "  ·  ".join(p for p in (server.place_for(entry), server.date_for(entry)) if p)
+    caption = "  ·  ".join(p for p in (server.caption_place_for(entry), server.date_for(entry)) if p)
     description = server.description_by_path.get(entry.path)
     if description:
         caption = f"{caption}\n{description}" if caption else description
@@ -825,6 +845,10 @@ def _build_info_lines(entry: PhotoEntry, server: "_Server") -> list[str]:
     place = location or server.place_for(entry)
     if place:
         lines.append(f"Location: {place}" + (" (entered manually)" if location else ""))
+    if server.places is not None and entry.lat is not None and entry.lon is not None:
+        described = describe_place(server.places.cached(entry.lat, entry.lon))
+        if described:
+            lines.append(f"Place: {described}")
     description = server.description_by_path.get(entry.path)
     if description:
         lines.append(f"Description: {description}")
@@ -857,6 +881,32 @@ def _location_suggestions(server: "_Server") -> list[dict]:
 
 def _location_matches(server: "_Server", label: str) -> set[str]:
     return {e.path for e in server.entries if server.place_for(e) == label}
+
+
+def _place_suggestions(server: "_Server") -> list[dict]:
+    """Hill/protected-area filter options ('L') from whatever the places
+    service has resolved so far - areas first (fewer, broader), then hills,
+    each alphabetical, matching the kiosk's 'l' picker."""
+    counts: dict[tuple[str, str], int] = {}
+    for entry in server.entries:
+        if entry.lat is None or entry.lon is None:
+            continue
+        for label_kind in place_labels(server.places.cached(entry.lat, entry.lon)):
+            counts[label_kind] = counts.get(label_kind, 0) + 1
+    suggestions = [
+        {"label": label, "kind": kind, "count": count, "display": f"{label} ({kind})"}
+        for (label, kind), count in counts.items()
+    ]
+    suggestions.sort(key=lambda s: (s["kind"] != "area", s["label"].casefold()))
+    return suggestions
+
+
+def _place_matches(server: "_Server", label: str, kind: str) -> set[str]:
+    return {
+        e.path for e in server.entries
+        if e.lat is not None and e.lon is not None
+        and (label, kind) in place_labels(server.places.cached(e.lat, e.lon))
+    }
 
 
 def _relative_paths_to_entry_paths(server: "_Server", relative_paths) -> set[str]:
@@ -927,6 +977,7 @@ class _Server(ThreadingHTTPServer):
         photo_root: Path | None = None,
         inference: InferenceService | None = None,
         classify: ClassifyService | None = None,
+        places: PlacesService | None = None,
         resize_host: str | None = None,
         resize_port: int = 8424,
         rotation_by_path: dict[str, int] | None = None,
@@ -944,6 +995,7 @@ class _Server(ThreadingHTTPServer):
         self.fade_ms = fade_ms
         self.inference = inference
         self.classify = classify
+        self.places = places
         self.has_locations = any(e.lat is not None and e.lon is not None for e in entries)
         # Shared across every session, not per-visitor - a photo's rotation
         # is its own property, not a viewing session's (matches the kiosk
@@ -976,6 +1028,18 @@ class _Server(ThreadingHTTPServer):
         if entry.lat is None or entry.lon is None:
             return None
         return self.geocode_cache.get(cache_key(entry.lat, entry.lon))
+
+    def caption_place_for(self, entry: PhotoEntry) -> str | None:
+        """Same as the kiosk's caption: a manually-entered location wins
+        outright, otherwise the places service's hill/area goes ahead of
+        the geocoded town/country."""
+        location = self.location_by_path.get(entry.path)
+        if location:
+            return location
+        place = None
+        if self.places is not None and entry.lat is not None and entry.lon is not None:
+            place = format_place(self.places.lookup(entry.lat, entry.lon))
+        return " · ".join(p for p in (place, self.place_for(entry)) if p) or None
 
     def date_for(self, entry: PhotoEntry) -> str:
         """A manually-entered date wins over the photo's own."""
@@ -1092,7 +1156,11 @@ class _Handler(BaseHTTPRequestHandler):
         elif parts.path == "/api/faces":
             self._handle_faces()
         elif parts.path == "/api/filter/categories":
-            self._handle_filter_categories()
+            scope = parse_qs(parts.query).get("scope", ["all"])[0]
+            if scope == "places":
+                self._handle_place_categories()
+            else:
+                self._handle_filter_categories()
         elif parts.path == "/api/filter/status":
             self._handle_filter_status()
         elif parts.path.startswith("/photo/"):
@@ -1252,6 +1320,27 @@ class _Handler(BaseHTTPRequestHandler):
         suggestions.sort(key=lambda s: s["display"].casefold())
         self._write_json({"status": "ok", "suggestions": suggestions}, session_id)
 
+    def _handle_place_categories(self):
+        session_id, _ = self.server.get_or_create_session(self._session_id_from_cookie())
+        places = self.server.places
+        if places is None:
+            self._write_json(
+                {"status": "unavailable", "message": "Place filter not configured (no --places-host)"}, session_id
+            )
+            return
+        if places.sweep_failed():
+            places.start_sweep(self.server.entries)  # retry a sweep the service was down for
+        suggestions = _place_suggestions(self.server)
+        result = {"status": "ok", "suggestions": suggestions}
+        if not suggestions:
+            if places.is_sweeping():
+                result = {"status": "loading"}
+            elif places.sweep_failed():
+                result["message"] = "Couldn't reach the places service - try again shortly."
+            else:
+                result["message"] = "No photos taken near a known hill or protected area."
+        self._write_json(result, session_id)
+
     def _handle_apply_filter(self):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b""
@@ -1277,7 +1366,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not selections:
             return self._clear_filter(session)
 
-        needs_classify = any(s.get("kind") != "location" for s in selections)
+        needs_classify = any(s.get("kind") not in ("location", "hill", "area") for s in selections)
         if needs_classify and self.server.classify is None:
             return {"status": "error", "message": "Category filter not configured (no --inference-host)"}
 
@@ -1287,6 +1376,10 @@ class _Handler(BaseHTTPRequestHandler):
             label, kind = s.get("label"), s.get("kind")
             if kind == "location":
                 matching_paths |= _location_matches(self.server, label)
+                continue
+            if kind in ("hill", "area"):
+                if self.server.places is not None:
+                    matching_paths |= _place_matches(self.server, label, kind)
                 continue
             cached = self.server.classify.lookup_filter(label)
             if cached is None:
@@ -1362,6 +1455,7 @@ class WebViewerServer:
         photo_root: Path | None = None,
         inference: InferenceService | None = None,
         classify: ClassifyService | None = None,
+        places: PlacesService | None = None,
         resize_host: str | None = None,
         resize_port: int = 8424,
         rotation_by_path: dict[str, int] | None = None,
@@ -1381,6 +1475,7 @@ class WebViewerServer:
             photo_root,
             inference,
             classify,
+            places,
             resize_host,
             resize_port,
             rotation_by_path,

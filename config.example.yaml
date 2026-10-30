@@ -121,6 +121,17 @@ exclude:
 # prefs_host: 192.168.1.109
 # prefs_port: 8098
 
+# Host/IP of a LAN box running the places service. When set, the caption
+# puts a nearby named hill (within ~500m) and any national park / national
+# landscape / national scenic area the photo was taken in ahead of the
+# geocoded town/country (e.g. "Scafell Pike (978 m), Lake District ·
+# Seathwaite, United Kingdom"), and the 'l' key filters by those hills and
+# areas. Lookups are cheap LAN requests, so the whole library is looked up
+# in the background on first run and cached in cache_dir/places-cache.json.
+# Unset (the default) disables this - no requests are made.
+# places_host: 192.168.1.109
+# places_port: 8100
+
 # Host/IP of a LAN box running the standalone resize service (see
 # resize_main.py) - offloads the decode/resize/JPEG-encode work behind the
 # web viewer's photos and Chromecast casting to that box instead of doing

@@ -115,6 +115,8 @@ routine settings change.
 | `--prefs-port` | `8098` | Port of the photo-prefs service on `--prefs-host` |
 | `--resize-host` | none (renders locally) | Host/IP of a LAN box running the standalone resize service (see below) to offload photo decode/resize/JPEG-encode work to - speeds up the on-screen slideshow itself as well as casting (`c`) - handy when this machine's own disk access to the library is slow (e.g. NFS) or its CPU is weak |
 | `--resize-port` | `8424` | Port of the resize service on `--resize-host` |
+| `--places-host` | none (disabled) | Host/IP of a LAN box running the places service (see below) - puts a nearby named hill and any national park/landscape/scenic area ahead of the town/country in the caption, and powers the `l` place filter |
+| `--places-port` | `8100` | Port of the places service on `--places-host` |
 | `--remote-library` | disabled | Fetch the photo index from `--resize-host` instead of scanning `--dir` locally - for a machine with no (or only slow) local access to the library at all. Requires `--resize-host`; `--dir` isn't needed in this mode |
 | `--video-burst-seconds` | `5` | When a video's turn comes up, play this many seconds of it live (silently, from a random start offset) instead of just showing its still frame; `0` disables this, keeping videos as always-a-still |
 | `--video-burst-exclude-category` | none | Category label (scene/object/face, as classified by the service on `--inference-classify-port`) whose videos should never live-burst, only ever show their still frame. Repeatable; requires `--inference-host` |
@@ -171,6 +173,11 @@ routine settings change.
   appears on a second caption line. Remembered the same way as rotation
 - `w` — show/hide a QR code (bottom-right) linking to the independent web
   viewer — a separate, standalone service, not this same photo; see below
+- `l` — same picker as `f`, but listing only the hills and protected areas
+  (national parks, national landscapes, national scenic areas) found by the
+  places service across the library (needs `--places-host`; see below),
+  areas first then hills, each with its photo count; same multi-select,
+  badge and clear mechanics as `f`
 - `n` — filter down to the `--recent-count` most-recently-taken photos (by
   date, not file-scan time), same badge/clear mechanics as the `f` picker's
   filters; `n` again (or picking "All photos" via `f`) clears back to the
@@ -259,6 +266,9 @@ reverse-geocoded into the shared cache; the web viewer never performs its
 own live lookups (to avoid hitting OpenStreetMap's Nominatim rate limit
 twice, and to avoid two processes writing the same cache file at once), so
 a very new photo's location may show blank until the kiosk has resolved it.
+(Hill/protected-area names from the places service are the exception -
+those are cheap LAN lookups, so the web viewer resolves them itself; see
+"About the places service".)
 
 Every photo it serves is decoded, resized, and JPEG-encoded on request - on
 weak hardware or a slow disk (e.g. a Raspberry Pi reading a photo library
@@ -491,6 +501,34 @@ location suggestions start sparse and fill in gradually rather than all at
 once - deliberately, since eagerly resolving every distinct spot up front
 would both take a long time (thousands of rate-limited requests) and starve
 caption lookups for whatever photo happens to be on screen.
+
+### About the places service
+
+With `--places-host` set, a companion places service on `--places-port`
+(default `8100`, not part of this repo) is asked `/place?lat=&lon=` for each
+photo's GPS position. It answers with a named hill within ~500 m (from the
+Database of British and Irish Hills) and any protected areas the point falls
+inside - national parks, national landscapes, national scenic areas. When
+there's a match, the caption puts it ahead of the Nominatim town/country,
+e.g. "Scafell Pike (978 m), Lake District · Seathwaite, United Kingdom ·
+March 5, 2020", and the `i` overlay adds a `Place:` line with the hill's
+height and distance. A location entered with `e` still replaces the whole
+lot.
+
+Unlike Nominatim, this is a fast LAN request with no rate limit, so on
+startup every distinct GPS location in the library (rounded the same ~110 m
+way as the geocode cache) is looked up in the background, with whatever's
+on screen jumping the queue. That's what lets the `l` picker list every
+hill and area up front instead of growing gradually. Results are cached
+permanently in `places-cache.json` under `--cache-dir`, so only the first
+run actually sweeps anything. If the service is unreachable the sweep is
+abandoned rather than retried photo by photo; pressing `l` again retries it.
+
+The web viewer does the same (`--places-host`/`--places-port`, or the
+config file): same caption, same `Place:` info line, and an `L` key (plus a
+🏔️ button on the touch control bar) for the hill/area filter. Since these
+lookups are cheap, it resolves them live itself rather than waiting on the
+kiosk the way it does for Nominatim names.
 
 ### About automatic orientation guessing
 

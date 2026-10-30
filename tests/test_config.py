@@ -16,6 +16,7 @@ def _args(**overrides) -> argparse.Namespace:
         inference_classify_port=None,
         inference_orientation_port=None, orientation_min_confidence=None,
         prefs_host=None, prefs_port=None,
+        places_host=None, places_port=None,
         video_burst_seconds=None, video_burst_exclude_category=None,
     )
     base.update(overrides)
@@ -187,3 +188,18 @@ def test_resize_host_from_config_and_cli():
     settings = resolve_settings(_args(dir="/photos", resize_host="10.0.0.5", resize_port=9424), config)
     assert settings.resize_host == "10.0.0.5"
     assert settings.resize_port == 9424
+
+
+def test_places_settings_default_off_and_from_config_and_cli():
+    settings = resolve_settings(_args(dir="/photos"), {})
+    assert settings.places_host is None
+    assert settings.places_port == 8100
+
+    config = {"places_host": "192.168.1.109", "places_port": 9100}
+    settings = resolve_settings(_args(dir="/photos"), config)
+    assert settings.places_host == "192.168.1.109"
+    assert settings.places_port == 9100
+
+    settings = resolve_settings(_args(dir="/photos", places_host="10.0.0.1", places_port=9200), config)
+    assert settings.places_host == "10.0.0.1"
+    assert settings.places_port == 9200

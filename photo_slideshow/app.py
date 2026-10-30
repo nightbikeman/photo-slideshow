@@ -37,6 +37,7 @@ from .indexer import (
 )
 from .inference import InferenceResult, InferenceService
 from .orientation import OrientationResult, OrientationService
+from .places import PlacesService, describe_place, format_place, place_labels
 from .prefs import format_partial_date, parse_partial_date, partial_date_to_input, save_prefs
 from .prefs_client import PrefsClient
 from .remote_control import RemoteControlServer
@@ -44,7 +45,8 @@ from .resize_client import ResizeClient, build_identity_relative_path_map
 
 PRELOAD_CACHE_SIZE = 4
 DETAILS_MAX_LENGTH = 2000  # the prefs service's own maxLength for location/description
-FILTER_PAGE_ROWS = 15  # rows shown per page in the 'f' picker; PgUp/PgDn and paging both step by this
+FILTER_PAGE_ROWS = 15  # rows shown per page in the 'f'/'l' picker; PgUp/PgDn and paging both step by this
+PLACE_SUGGESTIONS_REBUILD_MS = 2000  # coalesces a sweep's thousands of resolutions into occasional rebuilds
 VIDEO_BURST_DEBOUNCE_MS = 250  # only actually touch the video player once the user has settled on an entry
 # for at least this long - rapid-fire navigation (e.g. holding an arrow key) must never call
 # QMediaPlayer.setSource() faster than this. Observed on kiwi: hammering right-arrow through a run of
@@ -65,6 +67,7 @@ e          enter a location/description/date for the current photo (remembered p
 i          toggle photo info (EXIF/video metadata + scene/face/orientation detection + QR download code)
 f          filter photos by scene/object/face keyword and/or location
            (in the picker: Space checks/unchecks several, Enter applies them)
+l          filter photos by hill / national park or other protected area (needs --places-host)
 v          highlight and label faces on the current photo (needs --inference-host)
 c          cast current photo to Chromecast
 w          show/hide a QR code linking to the independent web viewer
@@ -279,6 +282,8 @@ class SlideshowWindow(QWidget):
         orientation_min_confidence: float = 0.6,
         resize_host: str | None = None,
         resize_port: int = 8424,
+        places_host: str | None = None,
+        places_port: int = 8100,
         video_burst_seconds: float = 5.0,
         video_burst_exclude_category: list[str] | None = None,
         recent_count: int = 200,
@@ -354,6 +359,16 @@ class SlideshowWindow(QWidget):
         self.geocoder.resolved.connect(self._on_location_resolved)
         self.has_locations = bool(self.location_by_path) or any(e.lat is not None and e.lon is not None for e in entries)
 
+        self.places: PlacesService | None = None
+        self._place_suggestions: list[Suggestion] = []  # hills + areas, for the 'l' picker
+        self._place_rebuild_timer = QTimer(self)
+        self._place_rebuild_timer.setSingleShot(True)
+        self._place_rebuild_timer.timeout.connect(self._on_place_suggestions_stale)
+        if places_host:
+            self.places = PlacesService(places_host, places_port, geocode_cache_path.parent / "places-cache.json")
+            self.places.resolved.connect(self._on_places_resolved)
+            self.places.sweep_finished.connect(self._on_place_suggestions_stale)
+
         self.inference: InferenceService | None = None
         if inference_host:
             self.inference = InferenceService(
@@ -388,7 +403,11 @@ class SlideshowWindow(QWidget):
 
         self.face_overlay_visible = False
 
+        self._filter_picker_mode = "all"  # "all" for 'f', "places" for 'l' - which list the shared picker shows
+        self._rebuild_place_suggestions()
         self._rebuild_filter_suggestions()  # seeds remote control's word list with whatever's already cached
+        if self.places is not None:
+            self.places.start_sweep(entries)
 
         self.video_burst_ms = int(video_burst_seconds * 1000)
         self.video_burst_enabled = video_burst_seconds > 0
@@ -766,7 +785,7 @@ class SlideshowWindow(QWidget):
     def _push_to_cast(self, entry: PhotoEntry):
         if self.cast_session is None or not self.casting:
             return
-        parts = [self._place_for(entry), self._date_for(entry), self.description_by_path.get(entry.path)]
+        parts = [self._caption_place_for(entry), self._date_for(entry), self.description_by_path.get(entry.path)]
         caption = "  ·  ".join(p for p in parts if p)  # rendered onto the image as a single line
         rotation = self.rotation_by_path.get(entry.path, 0)
         try:
@@ -793,8 +812,27 @@ class SlideshowWindow(QWidget):
         if self.classify is None and not self.has_locations:
             self._flash_filter_badge("Category filter not configured (no --inference-host, no GPS data)")
             return
+        self._open_filter_picker("all")
+
+    def toggle_place_picker(self):
+        """'l': same picker as 'f', but listing only the places service's
+        hills and protected areas (see places.py) - kept off the 'f' list,
+        which is already long enough with every scene/object/face/town."""
+        if self.filter_picker_visible:
+            self._close_filter_picker()
+            return
+        if self.places is None:
+            self._flash_filter_badge("Place filter not configured (no --places-host)")
+            return
+        if self.places.sweep_failed():
+            self.places.start_sweep(self.all_entries)  # retry a sweep the service was down for
+        self._rebuild_place_suggestions()
+        self._open_filter_picker("places")
+
+    def _open_filter_picker(self, mode: str):
+        self._filter_picker_mode = mode
         self.filter_picker_visible = True
-        if self.classify is not None:
+        if mode == "all" and self.classify is not None:
             self.classify.ensure_categories_loading()  # cheap no-op if already loaded/pending; retries after a prior failure
         self._rebuild_filter_suggestions()
         self._filter_selected = {(s.label, s.kind) for s in (self.active_filter or [])}
@@ -831,15 +869,39 @@ class SlideshowWindow(QWidget):
         self._filter_suggestions = merged
         self._push_filter_words_to_remote()
 
+    def _rebuild_place_suggestions(self):
+        """Counts photos per hill/area from whatever the places service has
+        already resolved - areas first (fewer, broader), then hills, each
+        alphabetical. Entries with a manually-entered location still count:
+        their GPS (which is what this is keyed on) is still right."""
+        if self.places is None:
+            return
+        counts: dict[tuple[str, str], int] = {}
+        for entry in self.all_entries:
+            if entry.lat is None or entry.lon is None:
+                continue
+            for label_kind in place_labels(self.places.cached(entry.lat, entry.lon)):
+                counts[label_kind] = counts.get(label_kind, 0) + 1
+        suggestions = [Suggestion(label=label, kind=kind, count=count) for (label, kind), count in counts.items()]
+        suggestions.sort(key=lambda s: (s.kind != "area", s.label.casefold()))
+        self._place_suggestions = suggestions
+
+    def _on_place_suggestions_stale(self):
+        self._rebuild_place_suggestions()
+        self._push_filter_words_to_remote()
+        if self.filter_picker_visible and self._filter_picker_mode == "places":
+            self._render_filter_picker()
+
     def _push_filter_words_to_remote(self):
         if self.remote_control is not None:
             self.remote_control.set_words([
                 {"label": s.label, "kind": s.kind, "count": s.count, "display": s.display}
-                for s in self._filter_suggestions
+                for s in (*self._filter_suggestions, *self._place_suggestions)
             ])
 
     def _current_filter_options(self) -> list[Suggestion | None]:
-        return [None, *self._filter_suggestions]  # None = pinned "All photos" / clear-filter entry, always index 0
+        suggestions = self._place_suggestions if self._filter_picker_mode == "places" else self._filter_suggestions
+        return [None, *suggestions]  # None = pinned "All photos" / clear-filter entry, always index 0
 
     def _initial_filter_cursor(self) -> int:
         options = self._current_filter_options()
@@ -897,7 +959,14 @@ class SlideshowWindow(QWidget):
         if page_end < len(options):
             rows.append('<div style="opacity:0.5;">▼ more below (PgDn)</div>')
         if len(options) == 1:  # nothing but the pinned "All photos" entry - explain why
-            if self._categories_error:
+            if self._filter_picker_mode == "places":
+                if self.places is not None and self.places.sweep_failed():
+                    rows.append('<div style="opacity:0.6;">Couldn\'t reach the places service - press l again to retry.</div>')
+                elif self.places is not None and self.places.is_sweeping():
+                    rows.append('<div style="opacity:0.6;">Still looking up places across the library — check back shortly.</div>')
+                else:
+                    rows.append('<div style="opacity:0.6;">No photos taken near a known hill or protected area.</div>')
+            elif self._categories_error:
                 rows.append(f'<div style="opacity:0.6;">Couldn\'t load categories: {html.escape(self._categories_error)}</div>')
             else:
                 rows.append('<div style="opacity:0.6;">Still building the suggestion list — check back shortly.</div>')
@@ -914,7 +983,7 @@ class SlideshowWindow(QWidget):
             # a quick clear, without first having to uncheck everything).
             chosen = []
         elif self._filter_selected:
-            chosen = [s for s in self._filter_suggestions if (s.label, s.kind) in self._filter_selected]
+            chosen = [s for s in options if s is not None and (s.label, s.kind) in self._filter_selected]
         else:
             # Nothing checked - fall back to whatever's highlighted, so a plain
             # arrow-down-then-Enter still works without needing Space first.
@@ -934,7 +1003,7 @@ class SlideshowWindow(QWidget):
             self._clear_filter()
             return
         self._pending_filter_keys.clear()  # invalidate any previous in-flight apply
-        needs_classify = any(s.kind not in ("location", "recent") for s in suggestions)
+        needs_classify = any(s.kind not in ("location", "recent", "hill", "area") for s in suggestions)
         if needs_classify and self.classify is None:
             self._flash_filter_badge("Category filter not configured (no --inference-host)")
             return
@@ -949,6 +1018,11 @@ class SlideshowWindow(QWidget):
                 self._filter_match_paths |= {
                     e.path for e in self.all_entries if self._place_for(e, resolve=False) == s.label
                 }
+                continue
+            if s.kind in ("hill", "area"):
+                # Also fully local - only ever suggested once the places
+                # service has resolved them (see _rebuild_place_suggestions).
+                self._filter_match_paths |= {e.path for e in self._entries_at_place(s.label, s.kind)}
                 continue
             if s.kind == "recent":
                 # Also fully local - sorted by taken_ts (which is already
@@ -1046,10 +1120,19 @@ class SlideshowWindow(QWidget):
         self._pending_filter_keys.clear()  # abort the whole multi-select apply, not just this one label
         self._flash_filter_badge(f"Couldn't load “{label}”: {message}")
 
+    def _entries_at_place(self, label: str, kind: str) -> list[PhotoEntry]:
+        if self.places is None:
+            return []
+        return [
+            e for e in self.all_entries
+            if e.lat is not None and e.lon is not None
+            and (label, kind) in place_labels(self.places.cached(e.lat, e.lon))
+        ]
+
     def _find_suggestion(self, display: str) -> Suggestion | None:
         # Matched against .display, not .label: that's what the remote control's
         # word datalist actually shows/sends (e.g. "Steve (face)", not "Steve").
-        return next((s for s in self._filter_suggestions if s.display == display), None)
+        return next((s for s in (*self._filter_suggestions, *self._place_suggestions) if s.display == display), None)
 
     def _on_remote_filter_selected(self, word: str):
         word = word.strip()
@@ -1065,7 +1148,7 @@ class SlideshowWindow(QWidget):
             self.filter_badge.hide()
         else:
             names = ", ".join(s.display for s in self.active_filter)
-            self.filter_badge.setText(f"Filtered: {names} · {self._active_filter_count} photos  (f to change)")
+            self.filter_badge.setText(f"Filtered: {names} · {self._active_filter_count} photos  (f/l to change)")
             self.filter_badge.show()
         self._position_filter_badge()
 
@@ -1565,13 +1648,28 @@ class SlideshowWindow(QWidget):
             return self.geocoder.lookup(entry.lat, entry.lon)
         return self.geocoder.cached_place(entry.lat, entry.lon)
 
+    def _caption_place_for(self, entry: PhotoEntry, resolve: bool = True) -> str | None:
+        """What the caption shows for a photo's location: a manually-entered
+        location ('e') wins outright; otherwise the places service's hill/
+        area (when there is one) ahead of the geocoded town/country, e.g.
+        "Scafell Pike (978 m), Lake District · Seathwaite, United Kingdom"."""
+        location = self.location_by_path.get(entry.path)
+        if location:
+            return location
+        geocoded = self._place_for(entry, resolve)
+        place = None
+        if self.places is not None and entry.lat is not None and entry.lon is not None:
+            info = self.places.lookup(entry.lat, entry.lon) if resolve else self.places.cached(entry.lat, entry.lon)
+            place = format_place(info)
+        return " · ".join(p for p in (place, geocoded) if p) or None
+
     def _date_for(self, entry: PhotoEntry) -> str:
         """A manually-entered date ('e') wins over the photo's own."""
         entered = self.date_by_path.get(entry.path)
         return format_partial_date(entered) if entered else _format_date(entry)
 
     def _update_caption(self, entry: PhotoEntry):
-        parts = [p for p in (self._place_for(entry), self._date_for(entry)) if p]
+        parts = [p for p in (self._caption_place_for(entry), self._date_for(entry)) if p]
         lines = ["  ·  ".join(parts)] if parts else []
         description = self.description_by_path.get(entry.path)
         if description:
@@ -1586,6 +1684,11 @@ class SlideshowWindow(QWidget):
             self._update_caption(entry)
         if self.exif_visible and entry and entry.lat is not None and entry.lon is not None and cache_key(entry.lat, entry.lon) == key:
             self._update_exif_panel()
+
+    def _on_places_resolved(self, key: str, info: dict):
+        self._on_geocode_resolved(key, "")  # same current-entry refresh of the caption and 'i' panel
+        if not self._place_rebuild_timer.isActive():
+            self._place_rebuild_timer.start(PLACE_SUGGESTIONS_REBUILD_MS)
 
     def _update_exif_panel(self):
         entry = getattr(self, "current_entry", None)
@@ -1609,6 +1712,10 @@ class SlideshowWindow(QWidget):
         place = self._place_for(entry)
         if place:
             lines.append(f"Location: {place}" + (" (entered manually)" if entry.path in self.location_by_path else ""))
+        if self.places is not None and entry.lat is not None and entry.lon is not None:
+            described = describe_place(self.places.cached(entry.lat, entry.lon))
+            if described:
+                lines.append(f"Place: {described}")
         description = self.description_by_path.get(entry.path)
         if description:
             lines.append(f"Description: {description}")
@@ -1796,6 +1903,7 @@ class SlideshowWindow(QWidget):
             or (self.inference is not None and self.inference.is_busy())
             or (self.orientation is not None and self.orientation.is_busy())
             or (self.classify is not None and self.classify.is_busy())
+            or (self.places is not None and self.places.is_busy())
         )
 
     def _tick_busy_indicator(self):
@@ -1942,6 +2050,8 @@ class SlideshowWindow(QWidget):
             self.toggle_web_qr()
         elif key == Qt.Key.Key_N:
             self.toggle_recent()
+        elif key == Qt.Key.Key_L:
+            self.toggle_place_picker()
         elif self.filter_picker_visible and key == Qt.Key.Key_Up:
             self._move_filter_cursor(-1)
         elif self.filter_picker_visible and key == Qt.Key.Key_Down:
@@ -1962,6 +2072,8 @@ class SlideshowWindow(QWidget):
             self.orientation.stop()
         if self.classify is not None:
             self.classify.stop()
+        if self.places is not None:
+            self.places.stop()
         if self.prefs_client is not None:
             self.prefs_client.stop()
         if self.download_server is not None:

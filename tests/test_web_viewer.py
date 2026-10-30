@@ -780,3 +780,147 @@ def test_photo_is_delegated_to_a_configured_resize_service(tmp_path):
         srv.stop()
         resize_srv.shutdown()
         resize_srv.server_close()
+
+
+# -- places service (hills / protected areas, 'L') ---------------------------
+
+class _FakePlaces:
+    """Stands in for PlacesService: a fixed cache, no network, no thread."""
+
+    def __init__(self, cache=None, sweeping=False, failed=False):
+        self._cache = dict(cache or {})
+        self._sweeping = sweeping
+        self._failed = failed
+        self.sweeps_started = 0
+
+    def cached(self, lat, lon):
+        return self._cache.get(cache_key(lat, lon))
+
+    def lookup(self, lat, lon):
+        return self.cached(lat, lon)
+
+    def is_sweeping(self):
+        return self._sweeping
+
+    def sweep_failed(self):
+        return self._failed
+
+    def start_sweep(self, entries):
+        self.sweeps_started += 1
+        return True
+
+
+_SCAFELL_INFO = {
+    "hill": "Scafell Pike", "height_m": 978.07, "distance_m": 19,
+    "areas": [{"name": "Lake District", "designation": "national_park"}],
+}
+_KESWICK_INFO = {"hill": None, "height_m": None, "distance_m": None,
+                 "areas": [{"name": "Lake District", "designation": "national_park"}]}
+
+
+def _place_entries(tmp_path):
+    scafell = PhotoEntry(path=str(tmp_path / "scafell.jpg"), mtime=0, size=0, taken_ts=1700000000, lat=54.4541, lon=-3.2116, width=80, height=60)
+    keswick = PhotoEntry(path=str(tmp_path / "keswick.jpg"), mtime=0, size=0, taken_ts=1700000000, lat=54.6, lon=-3.13, width=80, height=60)
+    london = PhotoEntry(path=str(tmp_path / "london.jpg"), mtime=0, size=0, taken_ts=1700000000, lat=51.5, lon=-0.12, width=80, height=60)
+    for e in (scafell, keswick, london):
+        Image.new("RGB", (80, 60)).save(e.path)
+    places = _FakePlaces({
+        cache_key(scafell.lat, scafell.lon): _SCAFELL_INFO,
+        cache_key(keswick.lat, keswick.lon): _KESWICK_INFO,
+        cache_key(london.lat, london.lon): {"hill": None, "height_m": None, "distance_m": None, "areas": []},
+    })
+    return scafell, keswick, london, places
+
+
+def test_caption_and_info_prepend_places_result_to_geocoded_name(tmp_path):
+    scafell, _, _, places = _place_entries(tmp_path)
+    geocode_cache = {cache_key(scafell.lat, scafell.lon): "Seathwaite, United Kingdom"}
+    srv = WebViewerServer(entries=[scafell], geocode_cache=geocode_cache, port=0, interval_ms=1000, fade_ms=0, places=places)
+    srv.start()
+    try:
+        opener, _ = _opener_with_cookies()
+        opener.open(f"http://127.0.0.1:{srv.port}/", timeout=5)
+        state = json.loads(opener.open(f"http://127.0.0.1:{srv.port}/api/next", timeout=5).read())
+        assert state["caption"].startswith("Scafell Pike (978 m), Lake District · Seathwaite, United Kingdom")
+        info = json.loads(opener.open(f"http://127.0.0.1:{srv.port}/api/info", timeout=5).read())
+        assert "Place: Scafell Pike (hill, 978 m, 19 m away); Lake District (national park)" in "\n".join(info["lines"])
+    finally:
+        srv.stop()
+
+
+def test_place_categories_list_areas_then_hills(tmp_path):
+    scafell, keswick, london, places = _place_entries(tmp_path)
+    srv = WebViewerServer(entries=[scafell, keswick, london], geocode_cache={}, port=0, interval_ms=1000, fade_ms=0, places=places)
+    srv.start()
+    try:
+        opener, _ = _opener_with_cookies()
+        opener.open(f"http://127.0.0.1:{srv.port}/", timeout=5)
+        data = json.loads(opener.open(f"http://127.0.0.1:{srv.port}/api/filter/categories?scope=places", timeout=5).read())
+        assert data["status"] == "ok"
+        assert data["suggestions"] == [
+            {"label": "Lake District", "kind": "area", "count": 2, "display": "Lake District (area)"},
+            {"label": "Scafell Pike", "kind": "hill", "count": 1, "display": "Scafell Pike (hill)"},
+        ]
+    finally:
+        srv.stop()
+
+
+def test_place_categories_unavailable_without_places_and_loading_while_sweeping(tmp_path):
+    entries = _make_entries(tmp_path, n=1)
+    srv = WebViewerServer(entries=entries, geocode_cache={}, port=0, interval_ms=1000, fade_ms=0)
+    srv.start()
+    try:
+        opener, _ = _opener_with_cookies()
+        opener.open(f"http://127.0.0.1:{srv.port}/", timeout=5)
+        data = json.loads(opener.open(f"http://127.0.0.1:{srv.port}/api/filter/categories?scope=places", timeout=5).read())
+        assert data["status"] == "unavailable"
+    finally:
+        srv.stop()
+
+    srv = WebViewerServer(entries=entries, geocode_cache={}, port=0, interval_ms=1000, fade_ms=0, places=_FakePlaces(sweeping=True))
+    srv.start()
+    try:
+        opener, _ = _opener_with_cookies()
+        opener.open(f"http://127.0.0.1:{srv.port}/", timeout=5)
+        data = json.loads(opener.open(f"http://127.0.0.1:{srv.port}/api/filter/categories?scope=places", timeout=5).read())
+        assert data["status"] == "loading"
+    finally:
+        srv.stop()
+
+
+def test_place_categories_retry_a_failed_sweep(tmp_path):
+    places = _FakePlaces(failed=True)
+    srv = WebViewerServer(entries=_make_entries(tmp_path, n=1), geocode_cache={}, port=0, interval_ms=1000, fade_ms=0, places=places)
+    srv.start()
+    try:
+        opener, _ = _opener_with_cookies()
+        opener.open(f"http://127.0.0.1:{srv.port}/", timeout=5)
+        data = json.loads(opener.open(f"http://127.0.0.1:{srv.port}/api/filter/categories?scope=places", timeout=5).read())
+        assert places.sweeps_started == 1
+        assert "Couldn't reach" in data["message"]
+    finally:
+        srv.stop()
+
+
+def test_apply_hill_filter_restricts_playlist_without_classify(tmp_path):
+    scafell, keswick, london, places = _place_entries(tmp_path)
+    srv = WebViewerServer(entries=[scafell, keswick, london], geocode_cache={}, port=0, interval_ms=1000, fade_ms=0, places=places)
+    srv.start()
+    try:
+        opener, _ = _opener_with_cookies()
+        opener.open(f"http://127.0.0.1:{srv.port}/", timeout=5)
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{srv.port}/api/filter",
+            data=json.dumps({"selections": [{"label": "Lake District", "kind": "area", "display": "Lake District (area)"}]}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        data = json.loads(opener.open(req, timeout=5).read())
+        assert data["status"] == "ok"
+        assert data["active_filter"] == {"names": "Lake District (area)", "count": 2}
+        lake_ids = {srv._httpd.entry_id_by_path[scafell.path], srv._httpd.entry_id_by_path[keswick.path]}
+        for _ in range(6):
+            state = json.loads(opener.open(f"http://127.0.0.1:{srv.port}/api/next", timeout=5).read())
+            assert state["id"] in lake_ids
+    finally:
+        srv.stop()

@@ -207,6 +207,19 @@ def parse_args() -> argparse.Namespace:
         help="Port of the resize service on --resize-host (default: 8424).",
     )
     p.add_argument(
+        "--places-host",
+        default=None,
+        help="Host/IP of a LAN box running the places service - adds a nearby named hill and any national "
+        "park/landscape/scenic area to the caption, ahead of the geocoded town/country, and powers the 'l' "
+        "place filter. Unset (the default) disables this - no requests are made.",
+    )
+    p.add_argument(
+        "--places-port",
+        type=int,
+        default=None,
+        help="Port of the places service on --places-host (default: 8100).",
+    )
+    p.add_argument(
         "--video-burst-seconds",
         type=float,
         default=None,
@@ -377,6 +390,8 @@ def main():
         orientation_min_confidence=settings.orientation_min_confidence,
         resize_host=settings.resize_host,
         resize_port=settings.resize_port,
+        places_host=settings.places_host,
+        places_port=settings.places_port,
         video_burst_seconds=settings.video_burst_seconds,
         video_burst_exclude_category=video_burst_exclude_category,
         recent_count=settings.recent_count,

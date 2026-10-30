@@ -22,6 +22,7 @@
   'inference_orientation_port': slideshow_inference_orientation_port,
   'orientation_min_confidence': slideshow_orientation_min_confidence,
   'prefs_port': slideshow_prefs_port,
+  'places_port': slideshow_places_port,
   'resize_port': slideshow_resize_port,
   'video_burst_seconds': slideshow_video_burst_seconds,
   'video_burst_exclude_category': slideshow_video_burst_exclude_category,
@@ -32,5 +33,6 @@
 {% if slideshow_inference_host %}{% set _ = config.update({'inference_host': slideshow_inference_host}) %}{% endif %}
 {% if slideshow_resize_host %}{% set _ = config.update({'resize_host': slideshow_resize_host}) %}{% endif %}
 {% if slideshow_prefs_host %}{% set _ = config.update({'prefs_host': slideshow_prefs_host}) %}{% endif %}
+{% if slideshow_places_host %}{% set _ = config.update({'places_host': slideshow_places_host}) %}{% endif %}
 {% if slideshow_remote_library | bool %}{% set _ = config.update({'remote_library': true}) %}{% endif %}
 {{ config | to_nice_yaml(indent=2) }}

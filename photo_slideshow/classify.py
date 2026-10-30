@@ -25,12 +25,12 @@ REQUEST_TIMEOUT = 10.0
 @dataclass(frozen=True)
 class Suggestion:
     label: str  # raw value sent as ?category=; also the cache key
-    kind: str  # "scene" | "object" | "face"
+    kind: str  # "scene" | "object" | "face" (classify), "location" | "recent" (app), "hill" | "area" (places)
     count: int
 
     @property
     def display(self) -> str:
-        return f"{self.label} (face)" if self.kind == "face" else self.label
+        return f"{self.label} ({self.kind})" if self.kind in ("face", "hill", "area") else self.label
 
 
 class ClassifyService(QObject):

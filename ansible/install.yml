@@ -76,6 +76,11 @@
     # only, as before.
     slideshow_prefs_host: ""
     slideshow_prefs_port: 8098
+    # Host running the places service - adds a nearby named hill and any
+    # national park/landscape/scenic area to the caption and powers the 'l'
+    # place filter. Empty disables it.
+    slideshow_places_host: ""
+    slideshow_places_port: 8100
     # Host running the standalone resize service (see install_resize_service.yml,
     # ../resize_main.py) that this instance should offload photo decode/
     # resize/JPEG-encode work to (web viewer photos + Chromecast casting),

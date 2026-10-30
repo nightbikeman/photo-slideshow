@@ -28,6 +28,7 @@ from photo_slideshow.geocode import load_cache
 from photo_slideshow.indexer import build_index, build_relative_index, cap_timelapses, filter_by_min_size, thin_bursts
 from photo_slideshow.inference import InferenceService
 from photo_slideshow.library import load_remote_entries
+from photo_slideshow.places import PlacesService
 from photo_slideshow.prefs import load_prefs
 from photo_slideshow.prefs_client import PrefsClient, load_remote_prefs
 from photo_slideshow.resize_client import ResizeClient, build_identity_relative_path_map
@@ -79,6 +80,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--prefs-port", type=int, default=None,
         help="Port of the photo-prefs service on --prefs-host (default: 8098).",
+    )
+    p.add_argument(
+        "--places-host", default=None,
+        help="Host/IP of a LAN box running the places service - nearby hill/protected-area names in the caption "
+        "and the 'L' place filter (config-file only otherwise - see config.example.yaml).",
+    )
+    p.add_argument(
+        "--places-port", type=int, default=None,
+        help="Port of the places service on --places-host (default: 8100).",
     )
     return p.parse_args()
 
@@ -192,6 +202,14 @@ def main():
         classify = ClassifyService(settings.inference_host, settings.inference_classify_port)
         classify.ensure_categories_loading()
 
+    # Unlike the geocode cache above (a read-only snapshot, so this process
+    # never adds to Nominatim traffic), places lookups are cheap LAN calls,
+    # so this process resolves and sweeps them live, same as the kiosk.
+    places = None
+    if settings.places_host:
+        places = PlacesService(settings.places_host, settings.places_port, settings.cache_dir / "places-cache.json")
+        places.start_sweep(entries)
+
     server = WebViewerServer(
         entries=entries,
         geocode_cache=geocode_cache,
@@ -201,6 +219,7 @@ def main():
         photo_root=root,
         inference=inference,
         classify=classify,
+        places=places,
         resize_host=settings.resize_host,
         resize_port=settings.resize_port,
         rotation_by_path=rotation_by_path,
@@ -219,6 +238,8 @@ def main():
             inference.stop()
         if classify is not None:
             classify.stop()
+        if places is not None:
+            places.stop()
         if prefs_client is not None:
             prefs_client.stop()
 

@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from PIL import Image
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent, QPixmap
@@ -971,6 +972,7 @@ def test_find_suggestion_matches_display_not_bare_label():
     face suggestion selected from the mobile page."""
     win = SlideshowWindow.__new__(SlideshowWindow)  # bypass __init__: only exercising a pure lookup method
     win._filter_suggestions = [Suggestion(label="Steve", kind="face", count=5)]
+    win._place_suggestions = []
     assert win._find_suggestion("Steve (face)") is win._filter_suggestions[0]
     assert win._find_suggestion("Steve") is None
 
@@ -2550,3 +2552,141 @@ def test_position_face_overlay_centers_on_letterboxed_pixmap(window):
     assert (geo.width(), geo.height()) == (200, 100)
     assert geo.x() == (400 - 200) // 2
     assert geo.y() == (300 - 100) // 2
+
+
+# -- places service (hills / protected areas, 'l') ---------------------------
+
+_SCAFELL = (54.4541, -3.2116)
+_KESWICK = (54.6, -3.13)
+_LONDON = (51.5, -0.12)
+
+
+def _routed_get(place_payload=None):
+    """requests is one shared module, so patching places' requests.get
+    patches the geocoder's too - route by URL. Places requests fail unless
+    a payload is given (everything in these tests is pre-cached anyway)."""
+    def get(url, params=None, **kwargs):
+        if "nominatim" in url:
+            return _fake_response()
+        if place_payload is None:
+            raise requests.ConnectionError("not expected")
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = place_payload
+        return resp
+    return get
+
+
+def _places_window(qapp, tmp_path, coords, geocoded=None, **kwargs):
+    """A window with places_host set and a pre-seeded places cache, so no
+    request is ever needed (requests.get is also patched to fail loudly
+    for anything uncached, which the sweep then just gives up on)."""
+    from photo_slideshow.geocode import cache_key
+
+    entries = _entries_with_locations(tmp_path, coords)
+    (tmp_path / "places-cache.json").write_text(json.dumps({
+        cache_key(*_SCAFELL): {
+            "hill": "Scafell Pike", "height_m": 978.07, "distance_m": 19,
+            "areas": [{"name": "Lake District", "designation": "national_park"}],
+        },
+        cache_key(*_KESWICK): {
+            "hill": None, "height_m": None, "distance_m": None,
+            "areas": [{"name": "Lake District", "designation": "national_park"}],
+        },
+        cache_key(*_LONDON): {"hill": None, "height_m": None, "distance_m": None, "areas": []},
+    }))
+    geocode_cache_path = tmp_path / "geocode-cache.json"
+    geocode_cache_path.write_text(json.dumps({cache_key(*k): v for k, v in (geocoded or {}).items()}))
+    win = SlideshowWindow(
+        entries=entries, interval_ms=100_000, fade_ms=0,
+        geocode_cache_path=geocode_cache_path,
+        user_agent="test-agent/1.0",
+        download_enabled=False,
+        remote_control_enabled=False,
+        places_host="places.invalid",
+        **kwargs,
+    )
+    return win, entries
+
+
+def test_caption_prepends_places_result_to_geocoded_name(qapp, tmp_path):
+    with patch("photo_slideshow.places.requests.get", side_effect=_routed_get()):
+        win, entries = _places_window(qapp, tmp_path, [_SCAFELL], geocoded={_SCAFELL: "Seathwaite, United Kingdom"})
+        try:
+            assert win.caption_label.text().startswith(
+                "Scafell Pike (978 m), Lake District · Seathwaite, United Kingdom  ·  "
+            )
+            win.toggle_exif()
+            assert "Place: Scafell Pike (hill, 978 m, 19 m away); Lake District (national park)" in win.exif_content.text()
+        finally:
+            win.close()
+
+
+def test_entered_location_still_replaces_the_places_result(qapp, tmp_path):
+    with patch("photo_slideshow.places.requests.get", side_effect=_routed_get()):
+        entries_path = str(tmp_path / "Pictures" / "0.jpg")
+        win, entries = _places_window(qapp, tmp_path, [_SCAFELL], location_by_path={entries_path: "Grandma's garden"})
+        try:
+            assert win.caption_label.text().startswith("Grandma's garden  ·  ")
+            assert "Scafell" not in win.caption_label.text()
+        finally:
+            win.close()
+
+
+def test_l_picker_lists_only_places_areas_first(qapp, tmp_path):
+    with patch("photo_slideshow.places.requests.get", side_effect=_routed_get()):
+        win, entries = _places_window(qapp, tmp_path, [_SCAFELL, _KESWICK, _LONDON], geocoded={_LONDON: "London, United Kingdom"})
+        try:
+            _press(win, Qt.Key.Key_L)
+            assert win.filter_panel.isVisible() is True
+            text = win.filter_content.text()
+            assert "Lake District (area)  (2)" in text
+            assert "Scafell Pike (hill)  (1)" in text
+            assert text.index("Lake District") < text.index("Scafell Pike")
+            assert "London" not in text  # 'f' locations stay off the 'l' list
+            _press(win, Qt.Key.Key_L)
+            assert win.filter_panel.isVisible() is False
+        finally:
+            win.close()
+
+
+def test_applying_a_place_filter_needs_no_inference_host(qapp, tmp_path):
+    with patch("photo_slideshow.places.requests.get", side_effect=_routed_get()):
+        win, entries = _places_window(qapp, tmp_path, [_SCAFELL, _KESWICK, _LONDON])
+        try:
+            assert win.classify is None
+            _press(win, Qt.Key.Key_L)
+            _press(win, Qt.Key.Key_Down)  # "Lake District (area)"
+            _press(win, Qt.Key.Key_Return)
+            assert [(s.label, s.kind) for s in win.active_filter] == [("Lake District", "area")]
+            assert win._active_filter_count == 2
+            assert win.current_entry.path in (entries[0].path, entries[1].path)
+            assert "(f/l to change)" in win.filter_badge.text()
+        finally:
+            win.close()
+
+
+def test_l_without_places_host_flashes_not_configured(window):
+    _press(window, Qt.Key.Key_L)
+    assert window.filter_panel.isVisible() is False
+    assert "Place filter not configured" in window.filter_badge.text()
+
+
+def test_place_suggestions_appear_once_the_sweep_resolves(qapp, tmp_path):
+    entries = _entries_with_locations(tmp_path, [(56.7969, -5.0036)])
+    with patch("photo_slideshow.places.requests.get", side_effect=_routed_get({
+        "hill": {"near": True, "name": "Ben Nevis", "height_m": 1344.5, "distance_m": 5}, "areas": [],
+    })):
+        win = SlideshowWindow(
+            entries=entries, interval_ms=100_000, fade_ms=0,
+            geocode_cache_path=tmp_path / "geocode-cache.json",
+            user_agent="test-agent/1.0",
+            download_enabled=False,
+            remote_control_enabled=False,
+            places_host="places.invalid",
+        )
+        try:
+            assert _wait_until(lambda: any(s.label == "Ben Nevis" for s in win._place_suggestions), qapp)
+            assert _wait_until(lambda: "Ben Nevis (1344 m)" in win.caption_label.text(), qapp)
+        finally:
+            win.close()

@@ -59,6 +59,8 @@
     slideshow_inference_classify_port: 8095
     slideshow_resize_host: ""
     slideshow_resize_port: 8424
+    slideshow_places_host: ""
+    slideshow_places_port: 8100
     slideshow_remote_library: false
     # Disabled by default: on Raspberry Pi hardware, GStreamer's handling of
     # unsupported embedded metadata tracks (e.g. GoPro's 'meta/x-gst-fourcc-mebx'
