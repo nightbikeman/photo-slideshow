@@ -58,6 +58,7 @@ from .indexer import (
     read_video_metadata_dump,
 )
 from .inference import InferenceService
+from .prefs import format_partial_date
 from .prefs_client import PrefsClient
 from .resize_client import ResizeClient, build_identity_relative_path_map
 
@@ -780,8 +781,7 @@ updateTimerState();
 
 
 def _build_caption(entry: PhotoEntry, server: "_Server") -> str:
-    date_str = format_date(entry)
-    caption = "  ·  ".join(p for p in (server.place_for(entry), date_str) if p)
+    caption = "  ·  ".join(p for p in (server.place_for(entry), server.date_for(entry)) if p)
     description = server.description_by_path.get(entry.path)
     if description:
         caption = f"{caption}\n{description}" if caption else description
@@ -814,6 +814,9 @@ def _build_info_lines(entry: PhotoEntry, server: "_Server") -> list[str]:
         f"Taken: {entry.taken_dt.isoformat() if entry.taken_dt else 'unknown'}"
         + (" (guessed from file date, not EXIF/Takeout/QuickTime)" if entry.date_is_guess else ""),
     ]
+    entered_date = server.date_by_path.get(entry.path)
+    if entered_date:
+        lines.append(f"Date entered: {format_partial_date(entered_date)} ({entered_date})")
     if entry.lat is not None and entry.lon is not None:
         lines.append(f"GPS: {entry.lat:.6f}, {entry.lon:.6f}")
     else:
@@ -930,6 +933,7 @@ class _Server(ThreadingHTTPServer):
         prefs_client: PrefsClient | None = None,
         location_by_path: dict[str, str] | None = None,
         description_by_path: dict[str, str] | None = None,
+        date_by_path: dict[str, str] | None = None,
     ):
         super().__init__(address, handler_cls)
         self.entries = entries
@@ -950,6 +954,7 @@ class _Server(ThreadingHTTPServer):
         # up by this process on its next restart, same as `hidden`.
         self.location_by_path: dict[str, str] = dict(location_by_path or {})
         self.description_by_path: dict[str, str] = dict(description_by_path or {})
+        self.date_by_path: dict[str, str] = dict(date_by_path or {})
         self.prefs_client = prefs_client
         self.sessions: dict[str, _Session] = {}
         self.lock = threading.Lock()
@@ -971,6 +976,11 @@ class _Server(ThreadingHTTPServer):
         if entry.lat is None or entry.lon is None:
             return None
         return self.geocode_cache.get(cache_key(entry.lat, entry.lon))
+
+    def date_for(self, entry: PhotoEntry) -> str:
+        """A manually-entered date wins over the photo's own."""
+        entered = self.date_by_path.get(entry.path)
+        return format_partial_date(entered) if entered else format_date(entry)
 
     def render_photo(self, entry: PhotoEntry, rotation: int) -> bytes:
         """Renders (or returns the already-cached bytes for) `entry` at
@@ -1358,6 +1368,7 @@ class WebViewerServer:
         prefs_client: PrefsClient | None = None,
         location_by_path: dict[str, str] | None = None,
         description_by_path: dict[str, str] | None = None,
+        date_by_path: dict[str, str] | None = None,
         host: str = "0.0.0.0",
     ):
         self._httpd = _Server(
@@ -1376,6 +1387,7 @@ class WebViewerServer:
             prefs_client,
             location_by_path,
             description_by_path,
+            date_by_path,
         )
         self.port = self._httpd.server_port  # actual bound port, may differ from `port` if 0 (OS-assigned)
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)

@@ -252,11 +252,11 @@ def main():
     prefs_path = settings.cache_dir / "photo-prefs.json"
     prefs_client = PrefsClient(settings.prefs_host, settings.prefs_port) if settings.prefs_host else None
     if prefs_client is not None:
-        rotation_by_path, hidden_paths, oriented_paths, location_by_path, description_by_path = load_remote_prefs(
+        rotation_by_path, hidden_paths, oriented_paths, location_by_path, description_by_path, date_by_path = load_remote_prefs(
             prefs_client, prefs_path
         )
     else:
-        rotation_by_path, hidden_paths, oriented_paths, location_by_path, description_by_path = load_prefs(prefs_path)
+        rotation_by_path, hidden_paths, oriented_paths, location_by_path, description_by_path, date_by_path = load_prefs(prefs_path)
     library_label = "the remote library"
 
     if settings.remote_library:
@@ -359,6 +359,7 @@ def main():
         oriented_paths=oriented_paths,
         location_by_path=location_by_path,
         description_by_path=description_by_path,
+        date_by_path=date_by_path,
         active_hours=settings.active_hours,
         download_enabled=settings.download_enabled,
         download_port=settings.download_port,

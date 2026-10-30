@@ -9,11 +9,12 @@ import pytest
 from PIL import Image
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent, QPixmap
+from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QLineEdit
 
 from photo_slideshow import app as app_mod
 from photo_slideshow.app import Playlist, SlideshowWindow, _clamp_label_position, _rotate_point, load_pixmap
 from photo_slideshow.classify import Suggestion
-from photo_slideshow.indexer import PhotoEntry
+from photo_slideshow.indexer import PhotoEntry, format_date
 from photo_slideshow.inference import InferenceResult
 from photo_slideshow.orientation import OrientationResult
 from photo_slideshow.prefs import load_prefs
@@ -1509,7 +1510,7 @@ def test_e_key_saves_location_and_description_to_prefs_client(window):
     window.prefs_client = MagicMock()
     entry = window.current_entry
 
-    with patch.object(window, "_ask_details", return_value=("  Leeds ", "Tom's birthday")):
+    with patch.object(window, "_ask_details", return_value=("  Leeds ", "Tom's birthday", None)):
         _press(window, Qt.Key.Key_E)
 
     window.prefs_client.patch.assert_called_once_with(entry.path, location="Leeds", description="Tom's birthday")
@@ -1525,7 +1526,7 @@ def test_e_key_blanking_a_field_clears_it_and_leaves_unchanged_fields_alone(wind
     window.location_by_path[entry.path] = "Leeds"
     window.description_by_path[entry.path] = "Tom's birthday"
 
-    with patch.object(window, "_ask_details", return_value=("", "Tom's birthday")):
+    with patch.object(window, "_ask_details", return_value=("", "Tom's birthday", None)):
         _press(window, Qt.Key.Key_E)
 
     window.prefs_client.patch.assert_called_once_with(entry.path, location=None)
@@ -1543,12 +1544,90 @@ def test_e_key_persists_to_local_file_without_prefs_client(window, tmp_path):
     window.prefs_path = tmp_path / "photo-prefs.json"
     entry = window.current_entry
 
-    with patch.object(window, "_ask_details", return_value=("Leeds", "Tom's birthday")):
+    with patch.object(window, "_ask_details", return_value=("Leeds", "Tom's birthday", None)):
         _press(window, Qt.Key.Key_E)
 
     prefs = load_prefs(window.prefs_path)
     assert prefs.locations == {entry.path: "Leeds"}
     assert prefs.descriptions == {entry.path: "Tom's birthday"}
+
+
+def test_e_key_saves_entered_date_and_caption_and_info_show_it(window):
+    window.prefs_client = MagicMock()
+    entry = window.current_entry
+    derived = window.caption_label.text()
+
+    with patch.object(window, "_ask_details", return_value=("", "", "1982-11")):
+        _press(window, Qt.Key.Key_E)
+
+    window.prefs_client.patch.assert_called_once_with(entry.path, date="1982-11")
+    assert window.date_by_path[entry.path] == "1982-11"
+    assert window.caption_label.text() == "November 1982"
+    assert derived and derived != "November 1982"
+
+    window.exif_visible = True
+    window._update_exif_panel()
+    info = window.exif_content.text()
+    assert "Taken: 1970-01-01" in info  # the photo's own date is still shown...
+    assert "Date entered: November 1982 (1982-11)" in info  # ...alongside the entered one
+
+
+def test_e_key_clearing_the_date_reverts_to_the_photos_own(window):
+    window.prefs_client = MagicMock()
+    entry = window.current_entry
+    window.date_by_path[entry.path] = "1982-11"
+    window.location_by_path[entry.path] = "Leeds"
+
+    with patch.object(window, "_ask_details", return_value=("Leeds", "", None)):
+        _press(window, Qt.Key.Key_E)
+
+    window.prefs_client.patch.assert_called_once_with(entry.path, date=None)
+    assert entry.path not in window.date_by_path
+    assert window.caption_label.text() == f"Leeds  ·  {format_date(entry)}"
+
+
+def test_e_key_unchanged_date_is_not_resent(window):
+    window.prefs_client = MagicMock()
+    entry = window.current_entry
+    window.date_by_path[entry.path] = "1982-11"
+
+    with patch.object(window, "_ask_details", return_value=("Leeds", "", "1982-11")):
+        _press(window, Qt.Key.Key_E)
+
+    window.prefs_client.patch.assert_called_once_with(entry.path, location="Leeds")
+
+
+def test_details_dialog_refuses_to_save_an_unrecognised_date(window):
+    entry = window.current_entry
+    window.date_by_path[entry.path] = "2014-05-04"
+    seen = {}
+
+    def fake_exec(dialog):
+        location, description, date_edit = dialog.findChildren(QLineEdit)
+        seen["prefilled"] = date_edit.text()
+        hint = dialog.findChild(QLabel, "dateHint")
+        save = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save)
+        date_edit.setText("31-02-2014")
+        save.click()
+        seen["rejected_bad_date"] = dialog.result() != QDialog.DialogCode.Accepted
+        seen["error_hint"] = hint.text()
+        date_edit.setText("nov 82")
+        seen["hint"] = hint.text()
+        save.click()
+        return dialog.result()
+
+    class ScriptedDialog(QDialog):
+        def exec(self):
+            return fake_exec(self)
+
+    with patch.object(app_mod, "QDialog", ScriptedDialog):
+        result = window._ask_details(entry)
+
+    assert seen["prefilled"] == "04-05-2014"  # shown back the European way
+    assert seen["rejected_bad_date"]
+    assert seen["error_hint"].startswith("Not a date")
+    assert seen["hint"] == "→ November 1982"
+    assert result == ("", "", "1982-11")
 
 
 def test_close_stops_prefs_client(qapp, tmp_path):

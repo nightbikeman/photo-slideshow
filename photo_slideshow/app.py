@@ -37,7 +37,7 @@ from .indexer import (
 )
 from .inference import InferenceResult, InferenceService
 from .orientation import OrientationResult, OrientationService
-from .prefs import save_prefs
+from .prefs import format_partial_date, parse_partial_date, partial_date_to_input, save_prefs
 from .prefs_client import PrefsClient
 from .remote_control import RemoteControlServer
 from .resize_client import ResizeClient, build_identity_relative_path_map
@@ -60,8 +60,8 @@ HELP_TEXT = """Keyboard shortcuts
 Space / p  pause / resume
 r          rotate current photo 90° clockwise (remembered permanently)
 x          hide current photo - never shown again (remembered permanently)
-e          enter a location/description for the current photo (remembered permanently;
-           the location replaces the GPS place name in the caption)
+e          enter a location/description/date for the current photo (remembered permanently;
+           they replace the GPS place name and photo date in the caption)
 i          toggle photo info (EXIF/video metadata + scene/face/orientation detection + QR download code)
 f          filter photos by scene/object/face keyword and/or location
            (in the picker: Space checks/unchecks several, Enter applies them)
@@ -260,6 +260,7 @@ class SlideshowWindow(QWidget):
         oriented_paths: set[str] | None = None,
         location_by_path: dict[str, str] | None = None,
         description_by_path: dict[str, str] | None = None,
+        date_by_path: dict[str, str] | None = None,
         photo_root: Path | None = None,
         active_hours: tuple[dt_time, dt_time] | None = None,
         download_enabled: bool = True,
@@ -330,6 +331,7 @@ class SlideshowWindow(QWidget):
         self.oriented_paths: set[str] = set(oriented_paths or set())
         self.location_by_path: dict[str, str] = dict(location_by_path or {})
         self.description_by_path: dict[str, str] = dict(description_by_path or {})
+        self.date_by_path: dict[str, str] = dict(date_by_path or {})
         self.orientation_min_confidence = orientation_min_confidence
 
         self.all_entries = entries
@@ -764,8 +766,7 @@ class SlideshowWindow(QWidget):
     def _push_to_cast(self, entry: PhotoEntry):
         if self.cast_session is None or not self.casting:
             return
-        date_str = _format_date(entry)
-        parts = [self._place_for(entry), date_str, self.description_by_path.get(entry.path)]
+        parts = [self._place_for(entry), self._date_for(entry), self.description_by_path.get(entry.path)]
         caption = "  ·  ".join(p for p in parts if p)  # rendered onto the image as a single line
         rotation = self.rotation_by_path.get(entry.path, 0)
         try:
@@ -1299,7 +1300,7 @@ class SlideshowWindow(QWidget):
 
     def _save_prefs(self, path: str, **fields):
         """Persists a change to one photo's preferences - `fields` is any
-        subset of rotation_degrees/hidden/oriented/location/description, matching
+        subset of rotation_degrees/hidden/oriented/location/description/date, matching
         prefs_client.PrefsClient.patch's partial-update contract. With a
         prefs service configured, only that one field set is sent (a
         cheap, fire-and-forget PATCH); otherwise falls back to rewriting
@@ -1311,7 +1312,7 @@ class SlideshowWindow(QWidget):
         elif self.prefs_path is not None:
             save_prefs(
                 self.prefs_path, self.rotation_by_path, self.hidden_paths, self.oriented_paths,
-                self.location_by_path, self.description_by_path,
+                self.location_by_path, self.description_by_path, self.date_by_path,
             )
 
     def _maybe_guess_orientation(self, entry: PhotoEntry):
@@ -1383,6 +1384,7 @@ class SlideshowWindow(QWidget):
         # un-hiding a photo there brings its location/description back too.
         self.location_by_path.pop(entry.path, None)
         self.description_by_path.pop(entry.path, None)
+        self.date_by_path.pop(entry.path, None)
         self._save_prefs(entry.path, hidden=True, rotation_degrees=None, oriented=False)
         # Whatever was ahead of `entry` in forward (redo) history shifts down
         # into its slot once `entry` is removed below - remembered here so we
@@ -1406,10 +1408,11 @@ class SlideshowWindow(QWidget):
             self.next_photo()
 
     def edit_details(self):
-        """'e': lets the user type a location and/or description for the
-        current photo - the location replaces the GPS place name wherever
+        """'e': lets the user type a location, description and/or date for
+        the current photo - the location replaces the GPS place name wherever
         the caption is shown (here, when casting, in the web viewer, and in
-        the 'f' picker), the description is shown beneath it. Saved to the
+        the 'f' picker), the date replaces the photo's own date in the
+        caption, and the description is shown beneath it. Saved to the
         prefs service (or the local photo-prefs.json) like 'r'/'x'; blanking
         a field clears it."""
         entry = getattr(self, "current_entry", None)
@@ -1422,9 +1425,11 @@ class SlideshowWindow(QWidget):
         self._update_timer_state()
         self.setFocus()  # the modal dialog just had it - see _confirm_quit
 
-    def _ask_details(self, entry: PhotoEntry) -> tuple[str, str] | None:
+    def _ask_details(self, entry: PhotoEntry) -> tuple[str, str, str | None] | None:
         """The modal entry dialog - split out of edit_details so tests can
-        stub it. Returns (location, description), or None if cancelled."""
+        stub it. Returns (location, description, date) - the date already
+        parsed into the service's ISO form, None if blank - or None if
+        cancelled. Save is refused while the date doesn't parse."""
         dialog = QDialog(self)
         dialog.setWindowTitle("Photo details")
         dialog.setMinimumWidth(600)
@@ -1437,6 +1442,8 @@ class SlideshowWindow(QWidget):
             "QLineEdit { color: white; background-color: #3a3a3a; border: 1px solid #777; "
             "border-radius: 4px; padding: 6px; font-size: 16px; }"
             "QLineEdit:focus { border-color: #4a9eff; }"
+            "QLabel#dateHint { color: #aaa; font-size: 14px; }"
+            "QLabel#dateHint[error=\"true\"] { color: #ff6b6b; }"
             "QPushButton { color: white; background-color: #3a3a3a; border: 1px solid #777; "
             "border-radius: 4px; padding: 6px 18px; font-size: 15px; }"
             "QPushButton:default { border-color: #4a9eff; }"
@@ -1448,21 +1455,58 @@ class SlideshowWindow(QWidget):
         location_edit.setPlaceholderText(geocoded or "e.g. Grandma's garden, Leeds")
         description_edit = QLineEdit(self.description_by_path.get(entry.path, ""))
         description_edit.setMaxLength(DETAILS_MAX_LENGTH)
+        entered_date = self.date_by_path.get(entry.path)
+        date_edit = QLineEdit(partial_date_to_input(entered_date) if entered_date else "")
+        date_edit.setPlaceholderText(
+            entry.taken_dt.strftime("%d-%m-%Y") if entry.taken_dt else "e.g. 25-12-1982, 12-1982, nov 82, 1982"
+        )
+        date_hint = QLabel()
+        date_hint.setObjectName("dateHint")
         form.addRow("Location:", location_edit)
         form.addRow("Description:", description_edit)
+        form.addRow("Date:", date_edit)
+        form.addRow("", date_hint)
+
+        def update_date_hint() -> bool:
+            try:
+                parsed = parse_partial_date(date_edit.text())
+            except ValueError:
+                date_hint.setText("Not a date I recognise - try 25-12-1982, 12-1982, nov 82 or 1982")
+                ok = False
+            else:
+                if parsed is not None:
+                    date_hint.setText(f"→ {format_partial_date(parsed)}")
+                elif entered_date:
+                    date_hint.setText("Clears the entered date")
+                else:
+                    date_hint.setText("Leave blank to use the photo's own date")
+                ok = True
+            date_hint.setProperty("error", not ok)
+            date_hint.style().unpolish(date_hint)  # re-apply the [error] stylesheet selector
+            date_hint.style().polish(date_hint)
+            return ok
+
+        def accept_if_valid():
+            if update_date_hint():
+                dialog.accept()
+
+        date_edit.textChanged.connect(update_date_hint)
+        update_date_hint()
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dialog.accept)
+        buttons.accepted.connect(accept_if_valid)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return None
-        return location_edit.text(), description_edit.text()
+        return location_edit.text(), description_edit.text(), parse_partial_date(date_edit.text())
 
-    def _set_details(self, entry: PhotoEntry, location: str, description: str):
+    def _set_details(self, entry: PhotoEntry, location: str, description: str, date: str | None):
+        """`date` is already in the service's ISO form (see _ask_details)."""
         fields = {}
         for value, store, field in (
             (location.strip(), self.location_by_path, "location"),
             (description.strip(), self.description_by_path, "description"),
+            (date or "", self.date_by_path, "date"),
         ):
             if value == store.get(entry.path, ""):
                 continue
@@ -1521,9 +1565,13 @@ class SlideshowWindow(QWidget):
             return self.geocoder.lookup(entry.lat, entry.lon)
         return self.geocoder.cached_place(entry.lat, entry.lon)
 
+    def _date_for(self, entry: PhotoEntry) -> str:
+        """A manually-entered date ('e') wins over the photo's own."""
+        entered = self.date_by_path.get(entry.path)
+        return format_partial_date(entered) if entered else _format_date(entry)
+
     def _update_caption(self, entry: PhotoEntry):
-        date_str = _format_date(entry)
-        parts = [p for p in (self._place_for(entry), date_str) if p]
+        parts = [p for p in (self._place_for(entry), self._date_for(entry)) if p]
         lines = ["  ·  ".join(parts)] if parts else []
         description = self.description_by_path.get(entry.path)
         if description:
@@ -1551,6 +1599,9 @@ class SlideshowWindow(QWidget):
             f"Taken: {entry.taken_dt.isoformat() if entry.taken_dt else 'unknown'}"
             + (" (guessed from file date, not EXIF/Takeout/QuickTime)" if entry.date_is_guess else ""),
         ]
+        entered_date = self.date_by_path.get(entry.path)
+        if entered_date:
+            lines.append(f"Date entered: {format_partial_date(entered_date)} ({entered_date})")
         if entry.lat is not None and entry.lon is not None:
             lines.append(f"GPS: {entry.lat:.6f}, {entry.lon:.6f}")
         else:

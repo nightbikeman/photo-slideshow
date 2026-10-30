@@ -1,6 +1,6 @@
 """HTTP client for the shared photo-prefs-service on the LAN (see README) -
 centralizes the per-photo rotation/hidden/orientation-checked/location/
-description state that
+description/date state that
 used to live in each client's own local photo-prefs.json (see prefs.py,
 still used here as the offline fallback cache - see load_remote_prefs).
 
@@ -48,7 +48,7 @@ class PrefsClient:
 
     def patch(self, relative_path: str, **fields):
         """Fire-and-forget partial update (any subset of rotation_degrees/
-        hidden/oriented/location/description - None clears a field) - enqueues and returns immediately."""
+        hidden/oriented/location/description/date - None clears a field) - enqueues and returns immediately."""
         self._queue.put((relative_path, fields))
 
     def stop(self):

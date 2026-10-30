@@ -383,18 +383,21 @@ def test_caption_and_info_prefer_entered_location_and_show_description(tmp_path)
     srv = WebViewerServer(
         entries=[entry], geocode_cache=geocode_cache, port=0, interval_ms=1000, fade_ms=0,
         location_by_path={entry.path: "Eiffel Tower"}, description_by_path={entry.path: "Honeymoon"},
+        date_by_path={entry.path: "1982-11"},
     )
     srv.start()
     try:
         opener, _ = _opener_with_cookies()
         opener.open(f"http://127.0.0.1:{srv.port}/", timeout=5)
         state = json.loads(opener.open(f"http://127.0.0.1:{srv.port}/api/next", timeout=5).read())
-        assert state["caption"].startswith("Eiffel Tower  ·  ")
+        assert state["caption"].startswith("Eiffel Tower  ·  November 1982")
         assert state["caption"].endswith("\nHoneymoon")
         assert "Paris" not in state["caption"]
         lines = json.loads(opener.open(f"http://127.0.0.1:{srv.port}/api/info", timeout=5).read())["lines"]
         assert "Location: Eiffel Tower (entered manually)" in lines
         assert "Description: Honeymoon" in lines
+        assert any(line.startswith("Taken: 2023-11-14") for line in lines)
+        assert "Date entered: November 1982 (1982-11)" in lines
     finally:
         srv.stop()
 

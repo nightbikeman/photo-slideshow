@@ -2,6 +2,11 @@ import json
 import time
 from unittest.mock import MagicMock, patch
 
+from datetime import date
+
+import pytest
+
+from photo_slideshow.prefs import format_partial_date, parse_partial_date, partial_date_to_input
 from photo_slideshow.prefs_client import PrefsClient, load_remote_prefs
 
 
@@ -28,7 +33,7 @@ def test_get_all_parses_response():
     with patch("photo_slideshow.prefs_client.requests.get", return_value=_fake_response(payload)) as mock_get:
         client = PrefsClient("192.168.1.109", 8098)
         try:
-            rotations, hidden, oriented, _locations, _descriptions = client.get_all()
+            rotations, hidden, oriented, _locations, _descriptions, _dates = client.get_all()
             assert rotations == {"a.jpg": 90, "b.jpg": 180}
             assert hidden == {"c.jpg"}
             assert oriented == {"a.jpg", "d.jpg"}
@@ -62,6 +67,7 @@ def test_get_all_tolerates_an_older_service_without_locations():
             client.stop()
     assert prefs.locations == {}
     assert prefs.descriptions == {}
+    assert prefs.dates == {}
 
 
 def test_get_all_raises_on_request_failure():
@@ -127,7 +133,7 @@ def test_load_remote_prefs_success_writes_cache(tmp_path):
     with patch("photo_slideshow.prefs_client.requests.get", return_value=_fake_response(payload)):
         client = PrefsClient("192.168.1.109", 8098)
         try:
-            rotations, hidden, oriented, _locations, _descriptions = load_remote_prefs(client, cache_path)
+            rotations, hidden, oriented, _locations, _descriptions, _dates = load_remote_prefs(client, cache_path)
         finally:
             client.stop()
 
@@ -148,7 +154,7 @@ def test_load_remote_prefs_falls_back_to_cache_on_failure(tmp_path):
     with patch("photo_slideshow.prefs_client.requests.get", side_effect=requests_module.ConnectionError("refused")):
         client = PrefsClient("192.168.1.109", 8098)
         try:
-            rotations, hidden, oriented, _locations, _descriptions = load_remote_prefs(client, cache_path)
+            rotations, hidden, oriented, _locations, _descriptions, _dates = load_remote_prefs(client, cache_path)
         finally:
             client.stop()
 
@@ -165,7 +171,7 @@ def test_load_remote_prefs_empty_defaults_when_unreachable_and_no_cache(tmp_path
     with patch("photo_slideshow.prefs_client.requests.get", side_effect=requests_module.ConnectionError("refused")):
         client = PrefsClient("192.168.1.109", 8098)
         try:
-            rotations, hidden, oriented, _locations, _descriptions = load_remote_prefs(client, cache_path)
+            rotations, hidden, oriented, _locations, _descriptions, _dates = load_remote_prefs(client, cache_path)
         finally:
             client.stop()
 
@@ -181,6 +187,7 @@ def test_load_remote_prefs_caches_and_falls_back_to_locations_and_descriptions(t
     payload = {
         "rotations": {}, "hidden": [], "oriented": [],
         "locations": {"a.jpg": "Leeds"}, "descriptions": {"a.jpg": "First day at school"},
+        "dates": {"a.jpg": "1982-11"},
     }
     with patch("photo_slideshow.prefs_client.requests.get", return_value=_fake_response(payload)):
         client = PrefsClient("192.168.1.109", 8098)
@@ -198,3 +205,55 @@ def test_load_remote_prefs_caches_and_falls_back_to_locations_and_descriptions(t
 
     assert prefs.locations == {"a.jpg": "Leeds"}
     assert prefs.descriptions == {"a.jpg": "First day at school"}
+    assert prefs.dates == {"a.jpg": "1982-11"}
+
+
+# -- entered dates ----------------------------------------------------------
+
+TODAY = date(2026, 10, 30)
+
+
+@pytest.mark.parametrize("text, expected", [
+    # European numeric
+    ("04-05-2014", "2014-05-04"),
+    ("4/5/2014", "2014-05-04"),
+    ("4.5.2014", "2014-05-04"),
+    ("05-2014", "2014-05"),
+    ("04-05-82", "1982-05-04"),
+    # month names
+    ("nov 82", "1982-11"),
+    ("NOV 1982", "1982-11"),
+    ("November 1982", "1982-11"),
+    ("4 nov 1982", "1982-11-04"),
+    ("sept 1999", "1999-09"),
+    # year only, ISO
+    ("1982", "1982"),
+    ("2014-05-04", "2014-05-04"),
+    ("2014-05", "2014-05"),
+    # two-digit years pivot on the current year
+    ("dec 25", "2025-12"),
+    ("dec 26", "2026-12"),
+    ("dec 27", "1927-12"),
+    # blank clears
+    ("  ", None),
+])
+def test_parse_partial_date(text, expected):
+    assert parse_partial_date(text, today=TODAY) == expected
+
+
+@pytest.mark.parametrize("text", ["31-02-2014", "13-2014", "foo 82", "82", "1-2-3-4", "nov", "2014-5-4-1", "4 nov 982"])
+def test_parse_partial_date_rejects(text):
+    with pytest.raises(ValueError):
+        parse_partial_date(text, today=TODAY)
+
+
+def test_format_partial_date():
+    assert format_partial_date("1982") == "1982"
+    assert format_partial_date("1982-11") == "November 1982"
+    assert format_partial_date("1982-11-04") == "November 4, 1982"
+
+
+@pytest.mark.parametrize("value, typed", [("1982", "1982"), ("1982-11", "11-1982"), ("1982-11-04", "04-11-1982")])
+def test_partial_date_to_input_round_trips(value, typed):
+    assert partial_date_to_input(value) == typed
+    assert parse_partial_date(typed, today=TODAY) == value

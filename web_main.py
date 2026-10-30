@@ -149,11 +149,11 @@ def main():
     prefs_path = settings.cache_dir / "photo-prefs.json"
     prefs_client = PrefsClient(settings.prefs_host, settings.prefs_port) if settings.prefs_host else None
     if prefs_client is not None:
-        rotation_by_path, hidden_paths, _oriented_paths, location_by_path, description_by_path = load_remote_prefs(
+        rotation_by_path, hidden_paths, _oriented_paths, location_by_path, description_by_path, date_by_path = load_remote_prefs(
             prefs_client, prefs_path
         )
     else:
-        rotation_by_path, hidden_paths, _oriented_paths, location_by_path, description_by_path = load_prefs(prefs_path)
+        rotation_by_path, hidden_paths, _oriented_paths, location_by_path, description_by_path, date_by_path = load_prefs(prefs_path)
 
     if hidden_paths:
         entries = [e for e in entries if e.path not in hidden_paths]
@@ -206,6 +206,7 @@ def main():
         rotation_by_path=rotation_by_path,
         location_by_path=location_by_path,
         description_by_path=description_by_path,
+        date_by_path=date_by_path,
         prefs_client=prefs_client,
     )
     print(f"Web viewer available at http://{local_ip()}:{server.port}/")
