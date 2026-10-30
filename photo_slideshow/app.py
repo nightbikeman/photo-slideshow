@@ -55,6 +55,20 @@ VIDEO_BURST_DEBOUNCE_MS = 250  # only actually touch the video player once the u
 # "Could not change state... to PAUSED ASYNC" pipeline failures in the log), which correlated with
 # mmc0 kernel errors and the whole machine - not just the app - locking up.
 
+# Explicit colors for every dialog: as a child of the slideshow window, a
+# dialog inherits its "background-color: black" stylesheet but not a
+# matching text color, leaving Qt's default black-on-black.
+DIALOG_STYLESHEET = (
+    "QDialog, QMessageBox { background-color: #222; }"
+    "QLabel { color: white; background: transparent; font-size: 16px; }"
+    "QLineEdit { color: white; background-color: #3a3a3a; border: 1px solid #777; "
+    "border-radius: 4px; padding: 6px; font-size: 16px; }"
+    "QLineEdit:focus { border-color: #4a9eff; }"
+    "QPushButton { color: white; background-color: #3a3a3a; border: 1px solid #777; "
+    "border-radius: 4px; padding: 6px 18px; font-size: 15px; }"
+    "QPushButton:default { border-color: #4a9eff; }"
+)
+
 HELP_TEXT = """Keyboard shortcuts
 
 →          next photo
@@ -1516,20 +1530,10 @@ class SlideshowWindow(QWidget):
         dialog = QDialog(self)
         dialog.setWindowTitle("Photo details")
         dialog.setMinimumWidth(600)
-        # Explicit colors throughout: as a child of this window, the dialog
-        # inherits its "background-color: black" stylesheet but not a
-        # matching text color, leaving Qt's default black-on-black.
         dialog.setStyleSheet(
-            "QDialog { background-color: #222; }"
-            "QLabel { color: white; background: transparent; font-size: 16px; }"
-            "QLineEdit { color: white; background-color: #3a3a3a; border: 1px solid #777; "
-            "border-radius: 4px; padding: 6px; font-size: 16px; }"
-            "QLineEdit:focus { border-color: #4a9eff; }"
-            "QLabel#dateHint { color: #aaa; font-size: 14px; }"
+            DIALOG_STYLESHEET
+            + "QLabel#dateHint { color: #aaa; font-size: 14px; }"
             "QLabel#dateHint[error=\"true\"] { color: #ff6b6b; }"
-            "QPushButton { color: white; background-color: #3a3a3a; border: 1px solid #777; "
-            "border-radius: 4px; padding: 6px 18px; font-size: 15px; }"
-            "QPushButton:default { border-color: #4a9eff; }"
         )
         form = QFormLayout(dialog)
         location_edit = QLineEdit(self.location_by_path.get(entry.path, ""))
@@ -1995,12 +1999,14 @@ class SlideshowWindow(QWidget):
         remote control's Quit button, which already confirms via a JS
         confirm() dialog before sending the command."""
         self.timer.stop()
-        answer = QMessageBox.question(
-            self, "Quit Photo Slideshow", "Quit the slideshow?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer == QMessageBox.StandardButton.Yes:
+        # Built by hand rather than QMessageBox.question() so it can be styled.
+        box = QMessageBox(self)
+        box.setWindowTitle("Quit Photo Slideshow")
+        box.setText("Quit the slideshow?")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        box.setStyleSheet(DIALOG_STYLESHEET)
+        if box.exec() == QMessageBox.StandardButton.Yes:
             self.close()
         else:
             self._update_timer_state()

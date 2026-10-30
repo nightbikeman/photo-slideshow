@@ -305,17 +305,32 @@ def test_navigation_while_paused_does_not_resume_timer(window):
 
 def test_escape_asks_for_confirmation_before_quitting(window):
     with patch(
-        "photo_slideshow.app.QMessageBox.question",
+        "photo_slideshow.app.QMessageBox.exec",
         return_value=app_mod.QMessageBox.StandardButton.No,
-    ) as mock_question:
+    ) as mock_exec:
         _press(window, Qt.Key.Key_Escape)
-        assert mock_question.called
+        assert mock_exec.called
         assert window.timer.isActive() is True  # declined - timer resumes, window stays open
+
+
+def test_quit_dialog_has_readable_colors(window):
+    """Regression test: a plain QMessageBox.question() inherited the
+    window's black background with Qt's default black text."""
+    seen = {}
+
+    def fake_exec(box):
+        seen["stylesheet"] = box.styleSheet()
+        return app_mod.QMessageBox.StandardButton.No
+
+    with patch("photo_slideshow.app.QMessageBox.exec", fake_exec):
+        _press(window, Qt.Key.Key_Escape)
+    assert "QLabel { color: white" in seen["stylesheet"]
+    assert "QPushButton { color: white" in seen["stylesheet"]
 
 
 def test_q_key_quits_when_confirmed(window):
     with patch(
-        "photo_slideshow.app.QMessageBox.question",
+        "photo_slideshow.app.QMessageBox.exec",
         return_value=app_mod.QMessageBox.StandardButton.Yes,
     ):
         with patch.object(window, "close") as mock_close:
