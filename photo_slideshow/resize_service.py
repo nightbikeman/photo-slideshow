@@ -41,7 +41,9 @@ they were library photos."""
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
+import shutil
 import threading
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -132,6 +134,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._handle_exif(parse_qs(parts.query))
         elif parts.path == "/video-metadata":
             self._handle_video_metadata(parse_qs(parts.query))
+        elif parts.path == "/original":
+            self._handle_original(parse_qs(parts.query))
         else:
             self.send_error(404)
 
@@ -211,6 +215,27 @@ class _Handler(BaseHTTPRequestHandler):
         if target is None:
             return
         self._write_json({"rows": read_video_metadata_dump(str(target))})
+
+    def _handle_original(self, query: dict):
+        """The untouched original file's bytes - for a client that has no
+        copy of the library itself (remote-library mode, e.g. kiwi with no
+        NFS mount) but still needs the real file, like the kiosk's QR-code
+        photo download. Streamed in chunks rather than read whole, since
+        it may well be a large video."""
+        target = self._require_path_param(query)
+        if target is None:
+            return
+        try:
+            f = target.open("rb")
+        except OSError:
+            self.send_error(404)
+            return
+        with f:
+            self.send_response(200)
+            self.send_header("Content-Type", mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+            self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+            self.end_headers()
+            shutil.copyfileobj(f, self.wfile)
 
     def _require_path_param(self, query: dict) -> Path | None:
         relative_path = (query.get("path") or [None])[0]

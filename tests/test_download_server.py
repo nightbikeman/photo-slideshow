@@ -184,3 +184,31 @@ def test_build_url_contains_port_and_token():
         assert f":{server.port}/d/{token}" in url
     finally:
         server.stop()
+
+
+def test_custom_loader_supplies_the_bytes_instead_of_local_disk(server):
+    # remote-library mode: the path is relative to the resize service's
+    # library and doesn't exist here - only its name/type is used
+    token = server.issue_token("immich/2026/remote.jpg", ttl_seconds=60, load=lambda: b"from the resize service")
+    html = _fetch(f"http://127.0.0.1:{server.port}/d/{token}").read().decode("utf-8")
+    assert _extract_data_uri_bytes(html) == b"from the resize service"
+    assert 'download="remote.jpg"' in html
+
+
+def test_loader_failure_502s_and_does_not_burn_the_token(server):
+    calls = []
+
+    def flaky_load():
+        calls.append(1)
+        if len(calls) == 1:
+            raise ConnectionError("resize service unreachable")
+        return b"second time lucky"
+
+    token = server.issue_token("immich/flaky.jpg", ttl_seconds=60, load=flaky_load)
+    url = f"http://127.0.0.1:{server.port}/d/{token}"
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        _fetch(url)
+    assert exc_info.value.code == 502
+
+    html = _fetch(url).read().decode("utf-8")  # rescanning the same QR still works
+    assert _extract_data_uri_bytes(html) == b"second time lucky"

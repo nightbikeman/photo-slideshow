@@ -2705,3 +2705,27 @@ def test_place_suggestions_appear_once_the_sweep_resolves(qapp, tmp_path):
             assert _wait_until(lambda: "Ben Nevis (1344 m)" in win.caption_label.text(), qapp)
         finally:
             win.close()
+
+
+def test_download_loader_fetches_from_resize_service_in_remote_library_mode(window):
+    """Remote-library mode (kiwi): entry.path is relative to the resize
+    service's library and doesn't exist locally, so the download QR's
+    bytes must come from the service, not local disk."""
+    entry = PhotoEntry(path="immich/2026/not-on-this-machine.jpg", mtime=0, size=0, taken_ts=None, lat=None, lon=None)
+    window.resize_client = MagicMock()
+    window.resize_client.get_original.return_value = b"from fedora"
+    assert window._original_loader(entry)() == b"from fedora"
+
+    # service down and no local copy: the service's error surfaces (-> 502), not a misleading 404
+    window.resize_client.get_original.side_effect = ConnectionError("down")
+    with pytest.raises(ConnectionError):
+        window._original_loader(entry)()
+
+
+def test_download_loader_falls_back_to_local_file_when_resize_service_fails(window, tmp_path):
+    photo = tmp_path / "local.jpg"
+    photo.write_bytes(b"local bytes")
+    entry = PhotoEntry(path=str(photo), mtime=0, size=0, taken_ts=None, lat=None, lon=None)
+    window.resize_client = MagicMock()
+    window.resize_client.get_original.side_effect = KeyError(entry.path)
+    assert window._original_loader(entry)() == b"local bytes"

@@ -1823,7 +1823,7 @@ class SlideshowWindow(QWidget):
             self.qr_label.clear()
             self.qr_caption.clear()
             return
-        token = self.download_server.issue_token(entry.path, self.download_ttl)
+        token = self.download_server.issue_token(entry.path, self.download_ttl, load=self._original_loader(entry))
         url = self.download_server.build_url(token)
         qr_img = qrcode.make(url).convert("RGB")
         pixmap = pil_to_qpixmap(qr_img).scaled(
@@ -1832,6 +1832,28 @@ class SlideshowWindow(QWidget):
         minutes = int(self.download_ttl // 60) or 1
         self.qr_label.setPixmap(pixmap)
         self.qr_caption.setText(f"Scan to download the original file.\nExpires in {minutes} min or after first use.")
+
+    def _original_loader(self, entry: PhotoEntry):
+        """The download QR's byte source: tries the resize service first
+        when configured (in remote-library mode entry.path is relative to
+        *its* library and doesn't exist on this machine at all), falling
+        back to reading the file directly - same posture as
+        _get_metadata_dump. Runs on the download server's thread when the
+        link is actually used, not now."""
+        resize_client = self.resize_client
+
+        def load() -> bytes:
+            if resize_client is None:
+                return Path(entry.path).read_bytes()
+            try:
+                return resize_client.get_original(entry)
+            except Exception as remote_exc:
+                try:
+                    return Path(entry.path).read_bytes()
+                except OSError:
+                    raise remote_exc from None  # the local miss is expected in remote-library mode - report the real failure
+
+        return load
 
     # -- preloading ---------------------------------------------------------
 

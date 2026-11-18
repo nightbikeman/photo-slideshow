@@ -359,6 +359,30 @@ def test_video_thumbnail_is_resolvable_via_identity_map(server, resize_root):
     assert img.size == (400, 300)
 
 
+def test_original_endpoint_returns_the_untouched_file(server, resize_root):
+    resp = _get(server.server_address[1], "/original?path=root/sub/photo.jpg")
+    assert resp.headers["Content-Type"] == "image/jpeg"
+    assert resp.read() == (resize_root / "sub" / "photo.jpg").read_bytes()
+
+
+def test_original_endpoint_404s_for_missing_file(server):
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        _get(server.server_address[1], "/original?path=root/nope.jpg")
+    assert exc_info.value.code == 404
+
+
+def test_original_endpoint_403s_for_path_outside_root(server):
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        _get(server.server_address[1], "/original?path=root/../../../etc/passwd")
+    assert exc_info.value.code == 403
+
+
+def test_resize_client_get_original_round_trip(server, resize_root):
+    entries = [PhotoEntry(path="root/sub/photo.jpg", mtime=0, size=0, taken_ts=None, lat=None, lon=None)]
+    client = ResizeClient("127.0.0.1", server.server_address[1], build_identity_relative_path_map(entries))
+    assert client.get_original(entries[0]) == (resize_root / "sub" / "photo.jpg").read_bytes()
+
+
 def test_resize_client_get_exif_round_trip(server, resize_root):
     tagged = resize_root / "tagged.jpg"
     Image.new("RGB", (10, 10)).save(tagged, exif=piexif.dump({"0th": {piexif.ImageIFD.Make: b"TestCam"}}))

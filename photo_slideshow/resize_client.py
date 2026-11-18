@@ -20,6 +20,7 @@ import requests
 from .indexer import PhotoEntry
 
 REQUEST_TIMEOUT = 20.0
+ORIGINAL_TIMEOUT = 120.0  # an original can be a large video, not just a small rendered JPEG
 INDEX_TIMEOUT = 300.0  # a cold index build can take a while even on a fast box with a huge library
 
 _ENTRY_FIELDS = {f.name for f in fields(PhotoEntry)}
@@ -74,6 +75,15 @@ class ResizeClient:
 
     def get_video_metadata(self, entry: PhotoEntry) -> list[tuple[str, str]]:
         return self._get_dump("/video-metadata", entry)
+
+    def get_original(self, entry: PhotoEntry) -> bytes:
+        """The untouched original file (entry.path, not the display
+        source - for a video this is the video itself, not its still
+        frame)."""
+        relative_path = self._relative_path_by_path[entry.path]  # KeyError -> caller falls back to local
+        resp = requests.get(f"{self._base_url}/original", params={"path": relative_path}, timeout=ORIGINAL_TIMEOUT)
+        resp.raise_for_status()
+        return resp.content
 
     def _get_dump(self, route: str, entry: PhotoEntry) -> list[tuple[str, str]]:
         relative_path = self._relative_path_by_path[entry.path]  # KeyError -> caller falls back to local

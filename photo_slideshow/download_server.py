@@ -12,6 +12,7 @@ import secrets
 import socket
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,8 +28,9 @@ MAX_INLINE_BYTES = 20 * 1024 * 1024
 
 @dataclass
 class _Token:
-    path: str
+    path: str  # only used for the filename and MIME type - `load` fetches the bytes
     expires_at: float
+    load: Callable[[], bytes]
     used: bool = False
 
 
@@ -63,16 +65,27 @@ class _Handler(BaseHTTPRequestHandler):
             return
         token = parts.path.removeprefix("/d/")
 
-        path, status = self.server.owner.consume_token(token)
-        if path is None:
+        owner = self.server.owner
+        entry, status = owner.consume_token(token)
+        if entry is None:
             self.send_error(status, "Unknown link" if status == 404 else "Link expired or already used")
             return
 
         try:
-            data = Path(path).read_bytes()
-        except OSError:
+            data = entry.load()
+        except FileNotFoundError:
+            owner.release_token(token)  # let a rescan retry rather than burning the link on a failure
             self.send_error(404, "File not found")
             return
+        except Exception:
+            # e.g. the resize service (remote-library mode) unreachable -
+            # not lumped in with the 404 above even though requests'
+            # exceptions (and ConnectionError) are OSError subclasses
+            owner.release_token(token)
+            self.send_error(502, "Couldn't fetch the photo - try scanning again")
+            return
+
+        path = entry.path
 
         content_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
         filename = Path(path).name
@@ -167,18 +180,24 @@ class DownloadServer:
             self._httpd.shutdown()
         self._httpd.server_close()
 
-    def issue_token(self, path: str, ttl_seconds: float) -> str:
+    def issue_token(self, path: str, ttl_seconds: float, load: Callable[[], bytes] | None = None) -> str:
+        """`load` fetches the file's bytes when the link is used - defaults
+        to reading `path` off local disk. Remote-library mode passes one
+        that fetches from the resize service instead, since `path` there is
+        relative to that service's library and doesn't exist locally."""
+        if load is None:
+            load = Path(path).read_bytes
         token = secrets.token_urlsafe(16)
         now = time.monotonic()
         with self._lock:
             expired = [t for t, v in self._tokens.items() if v.used or v.expires_at <= now]
             for t in expired:
                 del self._tokens[t]
-            self._tokens[token] = _Token(path=path, expires_at=now + ttl_seconds)
+            self._tokens[token] = _Token(path=path, expires_at=now + ttl_seconds, load=load)
         return token
 
-    def consume_token(self, token: str) -> tuple[str | None, int]:
-        """On success, returns (path, 200) and marks the token used - each
+    def consume_token(self, token: str) -> tuple[_Token | None, int]:
+        """On success, returns (token entry, 200) and marks the token used - each
         token works exactly once. On failure, returns (None, 404) for an
         unrecognized token or (None, 410) for one that's expired or was
         already used."""
@@ -189,7 +208,15 @@ class DownloadServer:
             if entry.used or entry.expires_at <= time.monotonic():
                 return None, 410
             entry.used = True
-            return entry.path, 200
+            return entry, 200
+
+    def release_token(self, token: str):
+        """Un-uses a token consumed by a request that then failed to load
+        the file, so a transient failure doesn't burn the single-use link."""
+        with self._lock:
+            entry = self._tokens.get(token)
+            if entry is not None:
+                entry.used = False
 
     def build_url(self, token: str) -> str:
         return f"http://{local_ip()}:{self.port}/d/{token}"
