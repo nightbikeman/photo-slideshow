@@ -833,3 +833,7 @@ sockets, not mocked), and casting's caption rendering + rotation handling.
   have the same problem, untested. If picking this up: swapping to plain
   text ("PAUSED") or a font known to cover these glyphs are the two most
   likely fixes.
+
+## License
+
+Released under the MIT License. See [LICENSE](LICENSE) for details.
