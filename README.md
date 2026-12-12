@@ -706,7 +706,7 @@ see Option C instead — add it under `[photo_slideshow]` in
 ```ini
 [photo_slideshow]
 localhost ansible_connection=local
-kiwi ansible_user=steve
+carrot ansible_user=steve
 ```
 
 then run the same command with `-i inventory.ini install.yml` — that host
@@ -716,7 +716,7 @@ same way Option C's does: rsync'd from this checkout by default (needs
 both ends) to `~/.local/share/photo-slideshow` there, or set
 `photo_slideshow_git_repo` to a git URL to clone from that instead if you'd
 rather. Everything else — the venv, the config file, the systemd `--user`
-service — is set up the same way as the `localhost` case, just on `kiwi`.
+service — is set up the same way as the `localhost` case, just on `carrot`.
 
 (This remote-host path has been run for real against `kiwi`, a Raspberry
 Pi 4 with its own desktop session — worth knowing if you hit a

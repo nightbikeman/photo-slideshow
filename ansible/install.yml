@@ -212,11 +212,30 @@
         mode: "0644"
       register: web_unit_file
 
+    - name: Install the graphical-session activator target
+      ansible.builtin.template:
+        src: photo-slideshow-session.target.j2
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/systemd/user/photo-slideshow-session.target"
+        mode: "0644"
+      register: session_target_file
+
+    - name: Ensure the XDG autostart directory exists
+      ansible.builtin.file:
+        path: "{{ ansible_facts['env']['HOME'] }}/.config/autostart"
+        state: directory
+        mode: "0755"
+
+    - name: Start the activator target at desktop login (XDG autostart)
+      ansible.builtin.template:
+        src: photo-slideshow-session.desktop.j2
+        dest: "{{ ansible_facts['env']['HOME'] }}/.config/autostart/photo-slideshow-session.desktop"
+        mode: "0644"
+
     - name: Reload the systemd user daemon
       ansible.builtin.systemd:
         daemon_reload: true
         scope: user
-      when: unit_file.changed or web_unit_file.changed
+      when: unit_file.changed or web_unit_file.changed or session_target_file.changed
 
     - name: Determine whether the running kiosk service is now stale
       ansible.builtin.set_fact:

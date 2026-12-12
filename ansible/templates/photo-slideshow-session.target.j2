@@ -1,0 +1,16 @@
+# Managed by Ansible (ansible/install.yml) - do not edit by hand.
+#
+# photo-slideshow.service is WantedBy=graphical-session.target, but some
+# desktops never activate that target themselves - e.g. Raspberry Pi OS's
+# rpd-labwc session (confirmed on carrot, 2026-12-12: after a reboot into
+# the autologin desktop the target stayed inactive and the slideshow never
+# started). graphical-session.target refuses a manual start, so this target
+# BindsTo it instead; the XDG autostart entry
+# photo-slideshow-session.desktop starts this one at desktop login. On
+# desktops that already activate graphical-session.target (e.g. GNOME)
+# starting this is a harmless no-op.
+
+[Unit]
+Description=Photo slideshow graphical session activator
+BindsTo=graphical-session.target
+Before=graphical-session.target

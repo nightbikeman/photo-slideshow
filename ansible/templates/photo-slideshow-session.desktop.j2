@@ -1,0 +1,9 @@
+# Managed by Ansible (ansible/install.yml) - do not edit by hand. See
+# photo-slideshow-session.target for why this exists.
+[Desktop Entry]
+Type=Application
+Name=Photo slideshow session
+Comment=Activates graphical-session.target so photo-slideshow.service starts at login
+Exec=sh -c 'systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP; systemctl --user start photo-slideshow-session.target'
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
